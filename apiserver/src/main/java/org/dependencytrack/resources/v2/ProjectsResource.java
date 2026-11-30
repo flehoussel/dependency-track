@@ -31,6 +31,7 @@ import org.dependencytrack.api.v2.model.ListProjectComponentsResponse;
 import org.dependencytrack.api.v2.model.ListProjectComponentsResponseItem;
 import org.dependencytrack.api.v2.model.ListProjectsResponse;
 import org.dependencytrack.api.v2.model.ProjectState;
+import org.dependencytrack.api.v2.model.Scope;
 import org.dependencytrack.api.v2.model.SortDirection;
 import org.dependencytrack.auth.Permissions;
 import org.dependencytrack.common.pagination.Page;
@@ -50,6 +51,7 @@ import org.dependencytrack.pkgmetadata.PackageArtifactMetadataDao;
 import org.dependencytrack.pkgmetadata.PackageMetadata;
 import org.dependencytrack.pkgmetadata.PackageMetadataDao;
 import org.dependencytrack.resources.AbstractApiResource;
+import org.dependencytrack.resources.v2.mapping.ModelMapper;
 import org.dependencytrack.util.PurlUtil;
 import org.owasp.security.logging.SecurityMarkers;
 import org.slf4j.Logger;
@@ -180,6 +182,7 @@ public class ProjectsResource extends AbstractApiResource implements ProjectsApi
             UUID uuid,
             Boolean onlyOutdated,
             Boolean onlyDirect,
+            List<Scope> scope,
             String q,
             List<String> expand,
             Integer limit,
@@ -221,6 +224,9 @@ public class ProjectsResource extends AbstractApiResource implements ProjectsApi
                             projectId,
                             onlyOutdated,
                             onlyDirect,
+                            scope != null
+                                    ? scope.stream().map(ModelMapper::mapScope).collect(Collectors.toSet())
+                                    : null,
                             /* searchText */ q,
                             expandOccurrenceCount,
                             limit,

@@ -61,6 +61,20 @@ get:
       description: Optionally exclude transitive dependencies so only direct dependencies are returned
       schema:
         type: boolean
+    - name: scope
+      in: query
+      description: |-
+        Filter by component scope. When multiple values are provided, components with **any** of the scopes are returned.
+
+        Components without a scope are `REQUIRED`, as defined by CycloneDX.
+        They match `REQUIRED`, and are returned without a `scope` value.
+      schema:
+        type: array
+        maxItems: 3
+        items:
+          $ref: "../../shared/schemas/scope.yaml"
+      style: form
+      explode: true
     - name: q
       in: query
       description: >-

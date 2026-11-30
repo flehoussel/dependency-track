@@ -52,6 +52,8 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 import static net.javacrumbs.jsonunit.assertj.JsonAssertions.assertThatJson;
@@ -189,6 +191,58 @@ public class ProjectsResourceTest extends ResourceTest {
                 .inPath("$.items[*].name")
                 .isArray()
                 .containsExactly("widget-core");
+    }
+
+    @Test
+    public void listProjectComponentsShouldFilterByScope() {
+        initializeWithPermissions(Permissions.VIEW_PORTFOLIO);
+
+        final Project project = qm.createProject("acme-app", null, null, null, null, null, null, false);
+        for (final var nameAndScope : List.of(
+                Map.entry("required-lib", Optional.of(Scope.REQUIRED)),
+                Map.entry("unscoped-lib", Optional.<Scope>empty()),
+                Map.entry("optional-lib", Optional.of(Scope.OPTIONAL)),
+                Map.entry("build-tool", Optional.of(Scope.EXCLUDED)))) {
+            final var component = new Component();
+            component.setProject(project);
+            component.setName(nameAndScope.getKey());
+            component.setScope(nameAndScope.getValue().orElse(null));
+            qm.persist(component);
+        }
+
+        // Components without scope are required, as defined by CycloneDX.
+        assertThatJson(getPlainTextBody(jersey.target("/projects/" + project.getUuid() + "/components")
+                        .queryParam("scope", "REQUIRED")
+                        .request()
+                        .header(X_API_KEY, apiKey)
+                        .get()))
+                .inPath("$.items[*].name")
+                .isArray()
+                .containsExactlyInAnyOrder("required-lib", "unscoped-lib");
+
+        assertThatJson(getPlainTextBody(jersey.target("/projects/" + project.getUuid() + "/components")
+                        .queryParam("scope", "OPTIONAL", "EXCLUDED")
+                        .request()
+                        .header(X_API_KEY, apiKey)
+                        .get()))
+                .inPath("$.items[*].name")
+                .isArray()
+                .containsExactlyInAnyOrder("optional-lib", "build-tool");
+
+        assertThatJson(getPlainTextBody(jersey.target("/projects/" + project.getUuid() + "/components")
+                        .request()
+                        .header(X_API_KEY, apiKey)
+                        .get()))
+                .inPath("$.items[*].name")
+                .isArray()
+                .containsExactlyInAnyOrder("required-lib", "unscoped-lib", "optional-lib", "build-tool");
+
+        final Response invalidScope = jersey.target("/projects/" + project.getUuid() + "/components")
+                .queryParam("scope", "UNKNOWN")
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(invalidScope.getStatus()).isEqualTo(400);
     }
 
     @Test

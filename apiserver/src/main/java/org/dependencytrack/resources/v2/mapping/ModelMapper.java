@@ -236,6 +236,14 @@ public class ModelMapper {
         };
     }
 
+    public static org.dependencytrack.model.Scope mapScope(Scope scope) {
+        return switch (scope) {
+            case EXCLUDED -> org.dependencytrack.model.Scope.EXCLUDED;
+            case OPTIONAL -> org.dependencytrack.model.Scope.OPTIONAL;
+            case REQUIRED -> org.dependencytrack.model.Scope.REQUIRED;
+        };
+    }
+
     public static org.dependencytrack.common.pagination.@Nullable SortDirection mapSortDirection(
             @Nullable SortDirection sortDirection) {
         return switch (sortDirection) {

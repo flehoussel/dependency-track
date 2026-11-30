@@ -26,6 +26,7 @@ import org.dependencytrack.model.Component;
 import org.dependencytrack.model.ComponentOccurrence;
 import org.dependencytrack.model.License;
 import org.dependencytrack.model.Project;
+import org.dependencytrack.model.Scope;
 import org.dependencytrack.persistence.jdbi.mapping.OptionalColumnRowMapper.Columns;
 import org.dependencytrack.persistence.jdbi.query.ListComponentsQuery;
 import org.dependencytrack.persistence.jdbi.query.ListProjectComponentsQuery;
@@ -144,6 +145,13 @@ public interface ComponentDao extends SqlObject, PaginationSupport {
                       WHERE "PROJECT"."ID" = "C"."PROJECT_ID"
                         AND "PROJECT"."DIRECT_DEPENDENCIES" @> JSONB_BUILD_ARRAY(JSONB_BUILD_OBJECT('uuid', "C"."UUID"))
                     )""");
+        }
+        if (query.scopes() != null && !query.scopes().isEmpty()) {
+            // Components without a scope are required, as defined by CycloneDX.
+            whereConditions.add(/* language=SQL */ """
+                    ("C"."SCOPE" = ANY(:scopes) OR (:includeUnscoped AND "C"."SCOPE" IS NULL))""");
+            queryParams.put("scopes", query.scopes().stream().map(Scope::name).toArray(String[]::new));
+            queryParams.put("includeUnscoped", query.scopes().contains(Scope.REQUIRED));
         }
         if (query.searchText() != null && !query.searchText().isBlank()) {
             whereConditions.add(/* language=SQL */ """

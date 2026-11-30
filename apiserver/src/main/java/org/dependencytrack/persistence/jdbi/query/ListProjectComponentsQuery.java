@@ -20,13 +20,17 @@ package org.dependencytrack.persistence.jdbi.query;
 
 import org.dependencytrack.common.pagination.Page;
 import org.dependencytrack.common.pagination.SortDirection;
+import org.dependencytrack.model.Scope;
 import org.jspecify.annotations.Nullable;
+
+import java.util.Set;
 
 /// @since 5.0.0
 public record ListProjectComponentsQuery(
         long projectId,
         @Nullable Boolean onlyOutdated,
         @Nullable Boolean onlyDirect,
+        @Nullable Set<Scope> scopes,
         @Nullable String searchText,
         boolean includeOccurrenceCount,
         int limit,
