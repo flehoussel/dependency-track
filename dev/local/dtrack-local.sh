@@ -17,7 +17,7 @@
 # Copyright (c) OWASP Foundation. All Rights Reserved.
 
 # Builds the API server from local sources and runs it with Docker Compose.
-# Usage: ./dtrack-local.sh {build|up|start|down|logs|status|reset}
+# Usage: ./dtrack-local.sh {build|up|start|down|logs|status|reset} [--log] [--debug] [--debug-import]
 
 set -euo pipefail
 
@@ -76,9 +76,57 @@ wait_healthy() {
   return 1
 }
 
+# Loggers raised to DEBUG by --debug: BOM import and vulnerability analysis.
+DEBUG_LOGGERS=(
+  org.dependencytrack.tasks
+  org.dependencytrack.parser
+  org.dependencytrack.analysis
+  org.dependencytrack.vulnanalysis
+)
+
+# Loggers raised to DEBUG by --debug-import: BOM import only.
+DEBUG_IMPORT_LOGGERS=(
+  org.dependencytrack.tasks.ImportBomWorkflow
+  org.dependencytrack.tasks.ImportBomActivity
+  org.dependencytrack.parser
+)
+
+# Starts the stack. Flags: --log, --debug, --debug-import.
+# Starting without a debug flag resets the API server to the default log levels.
+run_stack() {
+  local follow=false loggers=() opts="${DT_EXTRA_JAVA_OPTIONS:-}"
+  for arg in "$@"; do
+    case "${arg}" in
+      --log) follow=true ;;
+      --debug) loggers+=("${DEBUG_LOGGERS[@]}") ;;
+      --debug-import) loggers+=("${DEBUG_IMPORT_LOGGERS[@]}") ;;
+      *)
+        echo "Unknown option: ${arg}" >&2
+        usage >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  if (( ${#loggers[@]} > 0 )); then
+    log "DEBUG logging for: ${loggers[*]}"
+    for logger in "${loggers[@]}"; do
+      opts+=" -Ddt.logging.level.\"${logger}\"=DEBUG"
+    done
+  fi
+
+  DT_EXTRA_JAVA_OPTIONS="${opts}" compose up -d
+  wait_healthy
+
+  if [[ "${follow}" == "true" ]]; then
+    log "Following API server logs (Ctrl+C detaches, the stack keeps running)"
+    compose logs -f apiserver
+  fi
+}
+
 usage() {
   cat <<EOF
-Usage: $(basename "$0") <command>
+Usage: $(basename "$0") <command> [options]
 
 Commands:
   build   Build the API server JAR and the ${IMAGE} image
@@ -89,14 +137,23 @@ Commands:
   status  Show container status
   reset   Stop the stack and delete its volumes (database and data)
 
+Options for up and start:
+  --log           Follow API server logs once the stack is ready
+  --debug         DEBUG logs for BOM import and vulnerability analysis
+  --debug-import  DEBUG logs for BOM import only (parsing and processing)
+
 Environment:
   DT_MAVEN_IMAGE (${MAVEN_IMAGE})
   DT_API_PORT (8080), DT_FRONTEND_PORT (8081), DT_POSTGRES_PORT (5432)
   DT_FRONTEND_VERSION (5-snapshot), DT_APISERVER_MEMORY (2g)
+  DT_EXTRA_JAVA_OPTIONS  Extra JVM options, e.g. -Ddt.logging.level."<logger>"=DEBUG
 EOF
 }
 
-case "${1:-up}" in
+command="${1:-up}"
+shift || true
+
+case "${command}" in
   build)
     build_jar
     build_image
@@ -104,12 +161,10 @@ case "${1:-up}" in
   up)
     build_jar
     build_image
-    compose up -d
-    wait_healthy
+    run_stack "$@"
     ;;
   start)
-    compose up -d
-    wait_healthy
+    run_stack "$@"
     ;;
   down)
     compose down

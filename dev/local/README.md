@@ -43,6 +43,23 @@ Other commands:
 After changing code, run `up` again: the build cache makes rebuilds incremental,
 and Compose recreates only the API server container.
 
+## Logs
+
+`up` and `start` accept these options, which can be combined:
+
+| Option           | Effect                                                                               |
+|:-----------------|:-------------------------------------------------------------------------------------|
+| `--log`          | Follow API server logs once ready. Ctrl+C detaches, the stack keeps running          |
+| `--debug`        | DEBUG logs for BOM import and vulnerability analysis                                 |
+| `--debug-import` | DEBUG logs for BOM import only: `ImportBomWorkflow`, `ImportBomActivity` and parsers |
+
+```shell
+./dev/local/dtrack-local.sh up --log --debug-import
+```
+
+Debug levels last until the next `up` or `start`, which resets them unless the flag is passed again.
+To attach to a running stack, use `./dev/local/dtrack-local.sh logs`.
+
 ## Configuration
 
 | Variable              | Default                        | Purpose                                  |
