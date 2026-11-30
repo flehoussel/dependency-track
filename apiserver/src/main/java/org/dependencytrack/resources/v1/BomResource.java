@@ -63,6 +63,9 @@ import org.dependencytrack.notification.NotificationSubjectDao;
 import org.dependencytrack.parser.cyclonedx.CycloneDXExporter;
 import org.dependencytrack.parser.cyclonedx.CycloneDxValidator;
 import org.dependencytrack.parser.cyclonedx.InvalidBomException;
+import org.dependencytrack.parser.spdx.document.BomFormat;
+import org.dependencytrack.parser.spdx.document.BomFormatDetector;
+import org.dependencytrack.parser.spdx.document.SpdxValidator;
 import org.dependencytrack.persistence.QueryManager;
 import org.dependencytrack.persistence.jdbi.ConfigPropertyDao;
 import org.dependencytrack.proto.internal.workflow.v1.ImportBomArg;
@@ -151,6 +154,8 @@ public class BomResource extends AbstractApiResource {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(BomResource.class);
     private static final String DEFAULT_EXPORT_VERSION = "1.5";
+    private static final byte[] GZIP_MAGIC = {(byte) 0x1F, (byte) 0x8B};
+    private static final byte[] ZSTD_MAGIC = {(byte) 0x28, (byte) 0xB5, (byte) 0x2F, (byte) 0xFD};
 
     @Inject
     private DexEngine dexEngine;
@@ -382,7 +387,9 @@ public class BomResource extends AbstractApiResource {
             summary = "Upload a supported bill of material format document",
             description = """
                     <p>
-                      Expects CycloneDX and a valid project UUID. If a UUID is not specified,
+                      Expects CycloneDX, SPDX 2.2 / 2.3 JSON, SPDX 3.0.1 JSON-LD, or a tar archive of
+                      SPDX 2 JSON documents (as produced by the Yocto Project), and a valid project UUID.
+                      SPDX documents are converted to CycloneDX before processing. If a UUID is not specified,
                       then the <code>projectName</code> and <code>projectVersion</code> must be specified.
                       Optionally, if <code>autoCreate</code> is specified and <code>true</code> and the project does not exist,
                       the project will be created. In this scenario, the principal making the request will
@@ -390,7 +397,7 @@ public class BomResource extends AbstractApiResource {
                       or <strong>PROJECT_CREATION_UPLOAD</strong> permission.
                     </p>
                     <p>
-                      The BOM will be validated against the CycloneDX schema. If schema validation fails,
+                      The BOM will be validated against the CycloneDX or SPDX schema. If schema validation fails,
                       a response with problem details in RFC 9457 format will be returned. In this case,
                       the response's content type will be <code>application/problem+json</code>.
                     </p>
@@ -594,7 +601,9 @@ public class BomResource extends AbstractApiResource {
             summary = "Upload a supported bill of material format document",
             description = """
                     <p>
-                      Expects CycloneDX and a valid project UUID. If a UUID is not specified,
+                      Expects CycloneDX, SPDX 2.2 / 2.3 JSON, SPDX 3.0.1 JSON-LD, or a tar archive of
+                      SPDX 2 JSON documents (as produced by the Yocto Project), and a valid project UUID.
+                      SPDX documents are converted to CycloneDX before processing. If a UUID is not specified,
                       then the <code>projectName</code> and <code>projectVersion</code> must be specified.
                       Optionally, if <code>autoCreate</code> is specified and <code>true</code> and the project does not exist,
                       the project will be created. In this scenario, the principal making the request will
@@ -606,7 +615,7 @@ public class BomResource extends AbstractApiResource {
                       the supported MediaType is 'application/xml' or 'application/json'. If the BOM is compressed,
                       the supported MediaType is 'application/gzip' or 'application/zstd' and must match the actual
                       compression of the data.
-                      The BOM will be validated against the CycloneDX schema. If schema validation fails,
+                      The BOM will be validated against the CycloneDX or SPDX schema. If schema validation fails,
                       a response with problem details in RFC 9457 format will be returned. In this case,
                       the response's content type will be <code>application/problem+json</code>.
                     </p>
@@ -842,20 +851,19 @@ public class BomResource extends AbstractApiResource {
 
     // todo: make option to combine all the bom data so components are reconciled in a single pass.
     // todo: https://github.com/DependencyTrack/dependency-track/issues/130
-    private Response processUpload(ProjectInfo project, byte[] bomBytes) {
-        validateBom(bomBytes, project.tagNames(), project.uuid());
+    private Response processUpload(ProjectInfo project, byte[] uploadedBytes) {
+        final byte[] bomBytes = decompressIfNeeded(uploadedBytes);
+        final BomFormat bomFormat = BomFormatDetector.detect(bomBytes);
+        validateBom(bomBytes, bomFormat, project.tagNames(), project.uuid());
 
         final UUID bomUploadToken = Generators.timeBasedEpochRandomGenerator().generate();
 
         final FileMetadata bomFileMetadata;
         try {
-            // TODO: Provide mediaType to FileStorage#store. Should be any of:
-            //   * application/vnd.cyclonedx+json
-            //   * application/vnd.cyclonedx+xml
-            //  Consider also attaching the detected version, i.e. application/vnd.cyclonedx+xml; version=1.6
-            //  See https://cyclonedx.org/specification/overview/ -> Media Types.
-            bomFileMetadata =
-                    fileStorage.store("bom-upload/%s".formatted(bomUploadToken), new ByteArrayInputStream(bomBytes));
+            bomFileMetadata = fileStorage.store(
+                    "bom-upload/%s".formatted(bomUploadToken),
+                    bomFormat.mediaType(),
+                    new ByteArrayInputStream(bomBytes));
         } catch (IOException e) {
             LOGGER.error("Failed to store BOM for project: {}", project.uuid(), e);
             return Response.status(Response.Status.INTERNAL_SERVER_ERROR).build();
@@ -917,16 +925,56 @@ public class BomResource extends AbstractApiResource {
                         .map(org.dependencytrack.model.Tag::getName)
                         .toList()
                 : List.of();
-        validateBom(bomBytes, tagNames, project.getUuid());
+        // VEX documents are always CycloneDX.
+        validateBom(bomBytes, BomFormat.CYCLONEDX_JSON, tagNames, project.getUuid());
     }
 
-    private static void validateBom(byte[] bomBytes, List<String> projectTagNames, UUID projectUuid) {
+    /// Decompresses gzip or zstd compressed uploads.
+    ///
+    /// Clients cannot always declare the compression, e.g. for Base64 encoded uploads,
+    /// or archives such as Yocto's `*.spdx.tar.zst` uploaded without a matching content type.
+    private static byte[] decompressIfNeeded(byte[] bytes) {
+        final boolean isGzip = startsWith(bytes, GZIP_MAGIC);
+        final boolean isZstd = startsWith(bytes, ZSTD_MAGIC);
+        if (!isGzip && !isZstd) {
+            return bytes;
+        }
+
+        try (final InputStream decompressingStream = isGzip
+                        ? new GZIPInputStream(new ByteArrayInputStream(bytes))
+                        : new ZstdInputStream(new ByteArrayInputStream(bytes));
+                final var byteOrderMarkInputStream = BOMInputStream.builder()
+                        .setInputStream(decompressingStream)
+                        .get()) {
+            return readUpload(byteOrderMarkInputStream, ConfigKeys.BOM_UPLOAD_MAX_SIZE_BYTES);
+        } catch (IOException e) {
+            throw new WebApplicationException(
+                    e,
+                    new ProblemDetails(
+                                    400,
+                                    "The uploaded BOM could not be decompressed",
+                                    "The uploaded BOM looks %s compressed, but decompression failed"
+                                            .formatted(isGzip ? "gzip" : "zstd"))
+                            .toResponse());
+        }
+    }
+
+    private static boolean startsWith(byte[] bytes, byte[] prefix) {
+        return bytes.length >= prefix.length && Arrays.equals(bytes, 0, prefix.length, prefix, 0, prefix.length);
+    }
+
+    private static void validateBom(
+            byte[] bomBytes, BomFormat bomFormat, List<String> projectTagNames, UUID projectUuid) {
         if (!shouldValidate(projectTagNames)) {
             return;
         }
 
         try {
-            CycloneDxValidator.getInstance().validate(bomBytes);
+            if (bomFormat.isSpdx()) {
+                SpdxValidator.getInstance().validate(bomBytes, bomFormat);
+            } else {
+                CycloneDxValidator.getInstance().validate(bomBytes);
+            }
         } catch (InvalidBomException e) {
             final var problemDetails = new InvalidBomProblemDetails();
             problemDetails.setStatus(400);

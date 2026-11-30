@@ -42,9 +42,11 @@ import org.dependencytrack.common.pagination.Page;
 import org.dependencytrack.dex.engine.api.DexEngine;
 import org.dependencytrack.dex.engine.api.WorkflowRunMetadata;
 import org.dependencytrack.dex.engine.api.WorkflowRunStatus;
+import org.dependencytrack.dex.engine.api.request.CreateWorkflowRunRequest;
 import org.dependencytrack.dex.engine.api.request.ListWorkflowRunsRequest;
 import org.dependencytrack.filestorage.api.FileStorage;
 import org.dependencytrack.filestorage.memory.MemoryFileStorage;
+import org.dependencytrack.filestorage.proto.v1.FileMetadata;
 import org.dependencytrack.model.AnalysisResponse;
 import org.dependencytrack.model.AnalysisState;
 import org.dependencytrack.model.BomValidationMode;
@@ -68,6 +70,7 @@ import org.dependencytrack.persistence.command.MakeAnalysisCommand;
 import org.dependencytrack.persistence.jdbi.FindingAnalysisDao;
 import org.dependencytrack.persistence.jdbi.ProjectPropertyDao;
 import org.dependencytrack.persistence.jdbi.ProjectPropertyDao.ProjectPropertyRow;
+import org.dependencytrack.proto.internal.workflow.v1.ImportBomArg;
 import org.dependencytrack.resources.v1.vo.BomSubmitRequest;
 import org.dependencytrack.support.config.source.memory.MemoryConfigSource;
 import org.glassfish.jersey.client.ClientConfig;
@@ -84,6 +87,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 import jakarta.json.JsonObject;
 import jakarta.ws.rs.client.ClientBuilder;
@@ -141,6 +145,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.verify;
 
 class BomResourceTest extends ResourceTest {
 
@@ -1653,6 +1658,145 @@ class BomResourceTest extends ResourceTest {
                           "projectUuid": "${json-unit.matches:projectUuid}"
                         }
                         """);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void uploadSpdxBomShouldStoreDecompressedDocumentWithMediaTypeTest() throws Exception {
+        initializeWithPermissions(Permissions.BOM_UPLOAD);
+        final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
+        final byte[] spdxDocument = /* language=JSON */ """
+                {
+                  "spdxVersion": "SPDX-2.3",
+                  "dataLicense": "CC0-1.0",
+                  "SPDXID": "SPDXRef-DOCUMENT",
+                  "name": "acme-app",
+                  "documentNamespace": "https://example.com/spdx/acme-app",
+                  "creationInfo": {
+                    "created": "2024-01-02T03:04:05Z",
+                    "creators": ["Tool: acme-sbom-tool"]
+                  },
+                  "packages": [
+                    {
+                      "SPDXID": "SPDXRef-Package-lodash",
+                      "name": "lodash",
+                      "downloadLocation": "NOASSERTION"
+                    }
+                  ]
+                }
+                """.getBytes(StandardCharsets.UTF_8);
+
+        final var compressedDocument = new ByteArrayOutputStream();
+        try (final var zstdOutputStream = new ZstdOutputStream(compressedDocument)) {
+            zstdOutputStream.write(spdxDocument);
+        }
+
+        final var request = new BomSubmitRequest(
+                project.getUuid().toString(),
+                null,
+                null,
+                null,
+                false,
+                false,
+                true,
+                Base64.getEncoder().encodeToString(compressedDocument.toByteArray()));
+        final Response response = jersey.target(V1_BOM)
+                .request()
+                .header(X_API_KEY, apiKey)
+                .put(Entity.entity(request, MediaType.APPLICATION_JSON));
+        assertThat(response.getStatus()).isEqualTo(200);
+
+        final ArgumentCaptor<CreateWorkflowRunRequest<ImportBomArg>> runRequestCaptor =
+                ArgumentCaptor.forClass(CreateWorkflowRunRequest.class);
+        verify(DEX_ENGINE_MOCK).createRun(runRequestCaptor.capture());
+        final FileMetadata bomFileMetadata =
+                runRequestCaptor.getValue().argument().getBomFileMetadata();
+        assertThat(bomFileMetadata.getMediaType()).isEqualTo("application/spdx+json");
+        try (final var storedContent = fileStorage.get(bomFileMetadata)) {
+            assertThat(storedContent.readAllBytes()).isEqualTo(spdxDocument);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void uploadGzipCompressedSpdxBomWithByteOrderMarkTest() throws Exception {
+        initializeWithPermissions(Permissions.BOM_UPLOAD);
+        final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
+
+        final var compressedDocument = new ByteArrayOutputStream();
+        try (final var gzipOutputStream = new GZIPOutputStream(compressedDocument)) {
+            gzipOutputStream.write(new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF});
+            gzipOutputStream.write(/* language=JSON */ """
+                    {
+                      "spdxVersion": "SPDX-2.3",
+                      "dataLicense": "CC0-1.0",
+                      "SPDXID": "SPDXRef-DOCUMENT",
+                      "name": "acme-app",
+                      "documentNamespace": "https://example.com/spdx/acme-app",
+                      "creationInfo": {
+                        "created": "2024-01-02T03:04:05Z",
+                        "creators": ["Tool: acme-sbom-tool"]
+                      }
+                    }
+                    """.getBytes(StandardCharsets.UTF_8));
+        }
+
+        final var request = new BomSubmitRequest(
+                project.getUuid().toString(),
+                null,
+                null,
+                null,
+                false,
+                false,
+                true,
+                Base64.getEncoder().encodeToString(compressedDocument.toByteArray()));
+        final Response response = jersey.target(V1_BOM)
+                .request()
+                .header(X_API_KEY, apiKey)
+                .put(Entity.entity(request, MediaType.APPLICATION_JSON));
+        assertThat(response.getStatus()).isEqualTo(200);
+
+        final ArgumentCaptor<CreateWorkflowRunRequest<ImportBomArg>> runRequestCaptor =
+                ArgumentCaptor.forClass(CreateWorkflowRunRequest.class);
+        verify(DEX_ENGINE_MOCK).createRun(runRequestCaptor.capture());
+        assertThat(runRequestCaptor.getValue().argument().getBomFileMetadata().getMediaType())
+                .isEqualTo("application/spdx+json");
+    }
+
+    @Test
+    void uploadInvalidSpdxBomTest() {
+        initializeWithPermissions(Permissions.BOM_UPLOAD);
+        final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
+        final String bomString =
+                Base64.getEncoder().encodeToString(/* language=JSON */ """
+                {
+                  "spdxVersion": "SPDX-2.3",
+                  "dataLicense": "CC0-1.0",
+                  "SPDXID": "SPDXRef-DOCUMENT",
+                  "documentNamespace": "https://example.com/spdx/acme-app",
+                  "creationInfo": {
+                    "created": "2024-01-02T03:04:05Z",
+                    "creators": ["Tool: acme-sbom-tool"]
+                  }
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+        final var request =
+                new BomSubmitRequest(project.getUuid().toString(), null, null, null, false, false, true, bomString);
+        final Response response = jersey.target(V1_BOM)
+                .request()
+                .header(X_API_KEY, apiKey)
+                .put(Entity.entity(request, MediaType.APPLICATION_JSON));
+        assertThat(response.getStatus()).isEqualTo(400);
+        assertThatJson(getPlainTextBody(response)).isEqualTo(/* language=JSON */ """
+                {
+                  "status": 400,
+                  "title": "The uploaded BOM is invalid",
+                  "detail": "Schema validation failed",
+                  "errors": [
+                    "required property 'name' not found"
+                  ]
+                }
+                """);
     }
 
     @Test

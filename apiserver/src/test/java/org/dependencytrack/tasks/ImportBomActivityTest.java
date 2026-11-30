@@ -36,6 +36,7 @@ import org.dependencytrack.model.OrganizationalEntity;
 import org.dependencytrack.model.Project;
 import org.dependencytrack.model.ProjectMetadata;
 import org.dependencytrack.notification.NotificationScope;
+import org.dependencytrack.notification.proto.v1.BomConsumedOrProcessedSubject;
 import org.dependencytrack.notification.proto.v1.BomProcessingFailedSubject;
 import org.dependencytrack.notification.proto.v1.Notification;
 import org.dependencytrack.persistence.DatabaseSeedingInitTask;
@@ -317,6 +318,164 @@ class ImportBomActivityTest extends PersistenceCapableTest {
                                     .isEqualTo(org.cyclonedx.model.ExternalReference.Type.CITATION),
                             externalReference -> assertThat(externalReference.getType())
                                     .isEqualTo(org.cyclonedx.model.ExternalReference.Type.PATENT));
+        });
+    }
+
+    @Test
+    void informWithSpdx23DocumentTest() throws Exception {
+        useJdbiTransaction(DatabaseSeedingInitTask::seedDefaultLicenses);
+        final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
+
+        final var bomFileMetadata = storeBomFile(/* language=JSON */ """
+                {
+                  "spdxVersion": "SPDX-2.3",
+                  "dataLicense": "CC0-1.0",
+                  "SPDXID": "SPDXRef-DOCUMENT",
+                  "name": "acme-app",
+                  "documentNamespace": "https://example.com/spdx/acme-app",
+                  "creationInfo": {
+                    "created": "2024-01-02T03:04:05Z",
+                    "creators": ["Tool: acme-sbom-tool"]
+                  },
+                  "packages": [
+                    {
+                      "SPDXID": "SPDXRef-Package-app",
+                      "name": "acme-app",
+                      "versionInfo": "1.0.0",
+                      "downloadLocation": "NOASSERTION",
+                      "primaryPackagePurpose": "APPLICATION",
+                      "externalRefs": [
+                        {
+                          "referenceCategory": "PACKAGE-MANAGER",
+                          "referenceType": "purl",
+                          "referenceLocator": "pkg:maven/com.acme/acme-app@1.0.0"
+                        }
+                      ]
+                    },
+                    {
+                      "SPDXID": "SPDXRef-Package-lodash",
+                      "name": "npm:lodash",
+                      "versionInfo": "4.17.21",
+                      "downloadLocation": "NOASSERTION",
+                      "licenseConcluded": "MIT",
+                      "supplier": "Organization: OpenJS Foundation",
+                      "externalRefs": [
+                        {
+                          "referenceCategory": "PACKAGE-MANAGER",
+                          "referenceType": "purl",
+                          "referenceLocator": "pkg:npm/lodash@4.17.21"
+                        },
+                        {
+                          "referenceCategory": "SECURITY",
+                          "referenceType": "cpe23Type",
+                          "referenceLocator": "cpe:2.3:a:lodash:lodash:4.17.21:*:*:*:*:*:*:*"
+                        }
+                      ]
+                    }
+                  ],
+                  "relationships": [
+                    {
+                      "spdxElementId": "SPDXRef-DOCUMENT",
+                      "relationshipType": "DESCRIBES",
+                      "relatedSpdxElement": "SPDXRef-Package-app"
+                    },
+                    {
+                      "spdxElementId": "SPDXRef-Package-app",
+                      "relationshipType": "DEPENDS_ON",
+                      "relatedSpdxElement": "SPDXRef-Package-lodash"
+                    }
+                  ]
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+        activity.execute(null, buildArg(project, bomFileMetadata, UUID.randomUUID()));
+        assertBomProcessedNotification();
+        assertThat(getNotificationOutbox())
+                .satisfiesExactly(
+                        notification -> {
+                            assertThat(notification.getGroup()).isEqualTo(GROUP_BOM_CONSUMED);
+                            final var subject = notification.getSubject().unpack(BomConsumedOrProcessedSubject.class);
+                            assertThat(subject.getBom().getFormat()).isEqualTo("SPDX");
+                            assertThat(subject.getBom().getSpecVersion()).isEqualTo("2.3");
+                        },
+                        notification -> assertThat(notification.getGroup()).isEqualTo(GROUP_BOM_PROCESSED));
+
+        qm.getPersistenceManager().refresh(project);
+        assertThat(project.getLastBomImportFormat()).isEqualTo("SPDX 2.3");
+        assertThat(project.getClassifier()).isEqualTo(Classifier.APPLICATION);
+        assertThat(project.getPurl()).asString().isEqualTo("pkg:maven/com.acme/acme-app@1.0.0");
+
+        assertThat(qm.getAllComponents(project)).satisfiesExactly(component -> {
+            assertThat(component.getName()).isEqualTo("lodash");
+            assertThat(component.getVersion()).isEqualTo("4.17.21");
+            assertThat(component.getClassifier()).isEqualTo(Classifier.LIBRARY);
+            assertThat(component.getPurl()).asString().isEqualTo("pkg:npm/lodash@4.17.21");
+            assertThat(component.getCpe()).isEqualTo("cpe:2.3:a:lodash:lodash:4.17.21:*:*:*:*:*:*:*");
+            assertThat(component.getSupplier().getName()).isEqualTo("OpenJS Foundation");
+            assertThat(component.getResolvedLicense()).isNotNull();
+            assertThat(component.getResolvedLicense().getLicenseId()).isEqualTo("MIT");
+            assertThat(project.getDirectDependencies())
+                    .contains(component.getUuid().toString());
+        });
+    }
+
+    @Test
+    void informWithSpdx3DocumentTest() throws Exception {
+        final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
+
+        final var bomFileMetadata = storeBomFile(/* language=JSON */ """
+                {
+                  "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+                  "@graph": [
+                    {
+                      "type": "CreationInfo",
+                      "@id": "_:creationinfo",
+                      "specVersion": "3.0.1",
+                      "created": "2024-01-02T03:04:05Z",
+                      "createdBy": ["https://example.com/acme"]
+                    },
+                    {
+                      "type": "SpdxDocument",
+                      "spdxId": "https://example.com/document",
+                      "creationInfo": "_:creationinfo",
+                      "rootElement": ["https://example.com/package/app"]
+                    },
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/package/app",
+                      "name": "acme-app",
+                      "software_primaryPurpose": "application",
+                      "creationInfo": "_:creationinfo"
+                    },
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/package/lodash",
+                      "name": "lodash",
+                      "software_packageVersion": "4.17.21",
+                      "software_packageUrl": "pkg:npm/lodash@4.17.21",
+                      "creationInfo": "_:creationinfo"
+                    },
+                    {
+                      "type": "Relationship",
+                      "spdxId": "https://example.com/relationship/1",
+                      "from": "https://example.com/package/app",
+                      "to": ["https://example.com/package/lodash"],
+                      "relationshipType": "dependsOn",
+                      "creationInfo": "_:creationinfo"
+                    }
+                  ]
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+        activity.execute(null, buildArg(project, bomFileMetadata, UUID.randomUUID()));
+        assertBomProcessedNotification();
+
+        qm.getPersistenceManager().refresh(project);
+        assertThat(project.getLastBomImportFormat()).isEqualTo("SPDX 3.0.1");
+
+        assertThat(qm.getAllComponents(project)).satisfiesExactly(component -> {
+            assertThat(component.getName()).isEqualTo("lodash");
+            assertThat(component.getPurl()).asString().isEqualTo("pkg:npm/lodash@4.17.21");
+            assertThat(project.getDirectDependencies())
+                    .contains(component.getUuid().toString());
         });
     }
 
