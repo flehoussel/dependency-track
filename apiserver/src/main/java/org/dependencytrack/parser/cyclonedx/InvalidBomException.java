@@ -28,15 +28,15 @@ public class InvalidBomException extends RuntimeException {
 
     private final List<String> validationErrors;
 
-    InvalidBomException(final String message) {
+    public InvalidBomException(final String message) {
         this(message, (Throwable) null);
     }
 
-    InvalidBomException(final String message, final Throwable cause) {
+    public InvalidBomException(final String message, final Throwable cause) {
         this(message, cause, Collections.emptyList());
     }
 
-    InvalidBomException(final String message, final List<String> validationErrors) {
+    public InvalidBomException(final String message, final List<String> validationErrors) {
         this(message, null, validationErrors);
     }
 
