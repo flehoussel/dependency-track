@@ -32,6 +32,10 @@ import org.dependencytrack.model.Vex;
 import org.dependencytrack.notification.JdoNotificationEmitter;
 import org.dependencytrack.notification.NotificationModelConverter;
 import org.dependencytrack.parser.cyclonedx.CycloneDXVexImporter;
+import org.dependencytrack.parser.spdx.document.BomFormat;
+import org.dependencytrack.parser.spdx.document.BomFormatDetector;
+import org.dependencytrack.parser.spdx.document.ConvertedBom;
+import org.dependencytrack.parser.spdx.document.SpdxBomConverter;
 import org.dependencytrack.persistence.QueryManager;
 import org.dependencytrack.proto.internal.workflow.v1.ImportVexArg;
 import org.jspecify.annotations.NullMarked;
@@ -40,7 +44,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.file.NoSuchFileException;
 import java.util.Date;
 import java.util.UUID;
@@ -68,7 +74,8 @@ public final class ImportVexActivity implements Activity<ImportVexArg, Void> {
     }
 
     @Override
-    public @Nullable Void execute(ActivityContext ctx, @Nullable ImportVexArg arg) throws Exception {
+    public @Nullable Void execute(ActivityContext ctx, @Nullable ImportVexArg arg)
+            throws IOException, InterruptedException {
         if (arg == null) {
             throw new TerminalApplicationFailureException("No argument provided");
         }
@@ -97,26 +104,40 @@ public final class ImportVexActivity implements Activity<ImportVexArg, Void> {
                 throw new TerminalApplicationFailureException("Project %s does not exist".formatted(projectUuid));
             }
 
-            LOGGER.info("Processing CycloneDX VEX uploaded.");
+            final BomFormat vexFormat = BomFormatDetector.detect(vexBytes);
+            LOGGER.info("Processing {} VEX uploaded.", vexFormat.specName());
             final Vex vex = new Vex();
             vex.setProject(project);
             vex.setImported(new Date());
-            vex.setVexFormat(Vex.Format.CYCLONEDX);
 
             final Bom bom;
-            try {
-                final Parser parser = BomParserFactory.createParser(vexBytes);
-                bom = parser.parse(vexBytes);
-            } catch (ParseException e) {
-                throw new TerminalApplicationFailureException("Failed to parse VEX", e);
+            if (vexFormat.isSpdx()) {
+                // SPDX VEX statements are converted to CycloneDX, so they can be applied like a CycloneDX VEX.
+                final ConvertedBom convertedBom;
+                try {
+                    convertedBom = SpdxBomConverter.convert(vexBytes, vexFormat);
+                } catch (IllegalArgumentException | UncheckedIOException e) {
+                    throw new TerminalApplicationFailureException("Failed to convert SPDX VEX", e);
+                }
+                bom = convertedBom.bom();
+                vex.setVexFormat(Vex.Format.SPDX);
+                vex.setSpecVersion(convertedBom.specVersion());
+            } else {
+                try {
+                    final Parser parser = BomParserFactory.createParser(vexBytes);
+                    bom = parser.parse(vexBytes);
+                } catch (ParseException e) {
+                    throw new TerminalApplicationFailureException("Failed to parse VEX", e);
+                }
+                vex.setVexFormat(Vex.Format.CYCLONEDX);
+                vex.setSpecVersion(bom.getSpecVersion());
+                vex.setVexVersion(bom.getVersion());
             }
-            vex.setSpecVersion(bom.getSpecVersion());
-            vex.setVexVersion(bom.getVersion());
             vex.setSerialNumber(bom.getSerialNumber());
 
             final CycloneDXVexImporter vexImporter = new CycloneDXVexImporter();
             qm.runInTransaction(() -> vexImporter.applyVex(qm, bom, project));
-            LOGGER.info("Completed processing of CycloneDX VEX");
+            LOGGER.info("Completed processing of {} VEX", vexFormat.specName());
 
             final var notificationEmitter = new JdoNotificationEmitter(qm);
 

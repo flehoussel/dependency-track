@@ -914,14 +914,16 @@ public class BomResource extends AbstractApiResource {
         return bytes;
     }
 
-    static void validate(byte[] bomBytes, Project project) {
+    /// Validates an uploaded VEX document.
+    ///
+    /// VEX documents are CycloneDX, or SPDX documents whose VEX statements are converted to CycloneDX on import.
+    static void validate(byte[] vexBytes, Project project) {
         final List<String> tagNames = project.getTags() != null
                 ? project.getTags().stream()
                         .map(org.dependencytrack.model.Tag::getName)
                         .toList()
                 : List.of();
-        // VEX documents are always CycloneDX.
-        validateBom(bomBytes, BomFormat.CYCLONEDX_JSON, tagNames, project.getUuid());
+        validateBom(vexBytes, BomFormatDetector.detect(vexBytes), tagNames, project.getUuid());
     }
 
     private static void validateBom(

@@ -44,6 +44,7 @@ import org.dependencytrack.filestorage.proto.v1.FileMetadata;
 import org.dependencytrack.model.Project;
 import org.dependencytrack.model.validation.ValidUuid;
 import org.dependencytrack.parser.cyclonedx.CycloneDXExporter;
+import org.dependencytrack.parser.spdx.document.BomFormatDetector;
 import org.dependencytrack.persistence.QueryManager;
 import org.dependencytrack.proto.internal.workflow.v1.ImportVexArg;
 import org.dependencytrack.resources.AbstractApiResource;
@@ -197,11 +198,13 @@ public class VexResource extends AbstractApiResource {
     @Produces(MediaType.APPLICATION_JSON)
     @Operation(summary = "Upload a supported VEX document", description = """
                     <p>
-                      Expects CycloneDX and a valid project UUID. If a UUID is not specified,
-                      then the <code>projectName</code> and <code>projectVersion</code> must be specified.
+                      Expects CycloneDX, or an SPDX document in any format supported by the BOM upload,
+                      and a valid project UUID. The VEX statements of SPDX documents are converted to CycloneDX.
+                      If a UUID is not specified, then the <code>projectName</code> and <code>projectVersion</code>
+                      must be specified.
                     </p>
                     <p>
-                      The VEX will be validated against the CycloneDX schema. If schema validation fails,
+                      The VEX will be validated against the CycloneDX or SPDX schema. If schema validation fails,
                       a response with problem details in RFC 9457 format will be returned. In this case,
                       the response's content type will be <code>application/problem+json</code>.
                     </p>
@@ -269,11 +272,13 @@ public class VexResource extends AbstractApiResource {
     @Produces(MediaType.APPLICATION_JSON)
     @Operation(summary = "Upload a supported VEX document", description = """
                     <p>
-                      Expects CycloneDX and a valid project UUID. If a UUID is not specified,
-                      then the <code>projectName</code> and <code>projectVersion</code> must be specified.
+                      Expects CycloneDX, or an SPDX document in any format supported by the BOM upload,
+                      and a valid project UUID. The VEX statements of SPDX documents are converted to CycloneDX.
+                      If a UUID is not specified, then the <code>projectName</code> and <code>projectVersion</code>
+                      must be specified.
                     </p>
                     <p>
-                      The VEX will be validated against the CycloneDX schema. If schema validation fails,
+                      The VEX will be validated against the CycloneDX or SPDX schema. If schema validation fails,
                       a response with problem details in RFC 9457 format will be returned. In this case,
                       the response's content type will be <code>application/problem+json</code>.
                     </p>
@@ -394,8 +399,10 @@ public class VexResource extends AbstractApiResource {
 
         final FileMetadata vexFileMetadata;
         try {
-            vexFileMetadata =
-                    fileStorage.store("vex-upload/%s".formatted(vexUploadToken), new ByteArrayInputStream(vexBytes));
+            vexFileMetadata = fileStorage.store(
+                    "vex-upload/%s".formatted(vexUploadToken),
+                    BomFormatDetector.detect(vexBytes).mediaType(),
+                    new ByteArrayInputStream(vexBytes));
         } catch (IOException e) {
             LOGGER.error("Failed to store VEX for project: {}", project.getUuid(), e);
             return Response.status(Response.Status.INTERNAL_SERVER_ERROR).build();

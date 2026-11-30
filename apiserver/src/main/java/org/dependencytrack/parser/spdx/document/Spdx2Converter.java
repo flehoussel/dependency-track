@@ -26,6 +26,8 @@ import org.cyclonedx.model.Hash;
 import org.cyclonedx.model.License;
 import org.cyclonedx.model.LicenseChoice;
 import org.cyclonedx.model.license.Expression;
+import org.cyclonedx.model.vulnerability.Vulnerability;
+import org.dependencytrack.parser.spdx.document.BomAssembler.VulnerabilityAssessment;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,6 +60,13 @@ final class Spdx2Converter {
     private static final Pattern LICENSE_REF_PATTERN = Pattern.compile("^LicenseRef-[A-Za-z0-9.\\-]+$");
     private static final Pattern EXTERNAL_LICENSE_REF_PATTERN =
             Pattern.compile("DocumentRef-[A-Za-z0-9.\\-]+:(LicenseRef-[A-Za-z0-9.\\-]+)");
+
+    /// The Yocto Project lists the CVEs that patches of a recipe fix in its `sourceInfo`,
+    /// e.g. `CVEs fixed: CVE-2023-42363 CVE-2023-42364`.
+    private static final Pattern CVES_FIXED_PATTERN = Pattern.compile("CVEs fixed:([^\\n]*)", Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern CVE_ID_PATTERN = Pattern.compile("CVE-\\d{4}-\\d+", Pattern.CASE_INSENSITIVE);
+    private static final String CVES_FIXED_DETAIL = "Fixed according to the SPDX document (sourceInfo: CVEs fixed)";
 
     /// Relationships where the element depends on, or contains, the related element.
     private static final Set<String> FORWARD_DEPENDENCY_TYPES =
@@ -109,6 +118,7 @@ final class Spdx2Converter {
             @Nullable String licenseConcluded,
             @Nullable String licenseDeclared,
             @Nullable String primaryPackagePurpose,
+            @Nullable String sourceInfo,
             @Nullable List<Checksum> checksums,
             @Nullable List<ExternalRef> externalRefs) {}
 
@@ -175,6 +185,7 @@ final class Spdx2Converter {
         }
 
         inheritIdentifiersFromSources(assembler, generatedFromByRef);
+        generatedFromByRef.forEach(assembler::addGeneratedFrom);
 
         if (packagesWithAmbiguousIdentity > 0) {
             LOGGER.info(
@@ -299,9 +310,29 @@ final class Spdx2Converter {
             }
 
             assembler.addComponent(component);
+            addFixedVulnerabilities(assembler, ref, pkg.sourceInfo());
         }
 
         return packagesWithAmbiguousIdentity;
+    }
+
+    private static void addFixedVulnerabilities(BomAssembler assembler, String ref, @Nullable String sourceInfo) {
+        if (sourceInfo == null) {
+            return;
+        }
+
+        final var cvesFixedMatcher = CVES_FIXED_PATTERN.matcher(sourceInfo);
+        while (cvesFixedMatcher.find()) {
+            final var cveIdMatcher = CVE_ID_PATTERN.matcher(cvesFixedMatcher.group(1));
+            while (cveIdMatcher.find()) {
+                assembler.addVulnerabilityAssessment(new VulnerabilityAssessment(
+                        cveIdMatcher.group().toUpperCase(Locale.ROOT),
+                        ref,
+                        Vulnerability.Analysis.State.RESOLVED,
+                        null,
+                        CVES_FIXED_DETAIL));
+            }
+        }
     }
 
     private static List<String> purlsOf(Package pkg) {

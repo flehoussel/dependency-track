@@ -43,6 +43,7 @@ import org.dependencytrack.model.Severity;
 import org.dependencytrack.model.Vulnerability;
 import org.dependencytrack.persistence.command.MakeAnalysisCommand;
 import org.dependencytrack.persistence.jdbi.FindingAnalysisDao;
+import org.dependencytrack.proto.internal.workflow.v1.ImportVexArg;
 import org.dependencytrack.support.config.source.memory.MemoryConfigSource;
 import org.glassfish.jersey.client.ClientConfig;
 import org.glassfish.jersey.client.HttpUrlConnectorProvider;
@@ -56,6 +57,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
 
 import jakarta.ws.rs.client.ClientBuilder;
@@ -81,7 +83,9 @@ import static org.dependencytrack.persistence.jdbi.JdbiFactory.useJdbiTransactio
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.verify;
 
 public class VexResourceTest extends ResourceTest {
 
@@ -367,6 +371,83 @@ public class VexResourceTest extends ResourceTest {
 
         assertThat(response.getStatus()).isEqualTo(400);
         assertThat(getPlainTextBody(response)).isEqualTo("Invalid CycloneDX version specified.");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void uploadSpdxVexShouldStoreDocumentWithMediaTypeTest() throws Exception {
+        initializeWithPermissions(Permissions.VULNERABILITY_ANALYSIS_UPDATE);
+        final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
+
+        final byte[] spdxDocument = /* language=JSON */ """
+                {
+                  "spdxVersion": "SPDX-2.3",
+                  "dataLicense": "CC0-1.0",
+                  "SPDXID": "SPDXRef-DOCUMENT",
+                  "name": "acme-app",
+                  "documentNamespace": "https://example.com/spdx/acme-app",
+                  "creationInfo": {
+                    "created": "2024-01-02T03:04:05Z",
+                    "creators": ["Tool: acme-sbom-tool"]
+                  },
+                  "packages": [
+                    {
+                      "SPDXID": "SPDXRef-Package-busybox",
+                      "name": "busybox",
+                      "downloadLocation": "NOASSERTION",
+                      "sourceInfo": "CVEs fixed: CVE-2099-0001"
+                    }
+                  ]
+                }
+                """.getBytes(StandardCharsets.UTF_8);
+
+        final Response response = jersey.target(V1_VEX)
+                .request()
+                .header(X_API_KEY, apiKey)
+                .put(Entity.json(
+                        /* language=JSON */ """
+                        {
+                          "project": "%s",
+                          "vex": "%s"
+                        }
+                        """.formatted(
+                                        project.getUuid(), Base64.getEncoder().encodeToString(spdxDocument))));
+        assertThat(response.getStatus()).isEqualTo(200);
+
+        final ArgumentCaptor<CreateWorkflowRunRequest<ImportVexArg>> runRequestCaptor =
+                ArgumentCaptor.forClass(CreateWorkflowRunRequest.class);
+        verify(DEX_ENGINE_MOCK).createRun(runRequestCaptor.capture());
+        assertThat(runRequestCaptor.getValue().argument().getVexFileMetadata().getMediaType())
+                .isEqualTo("application/spdx+json");
+    }
+
+    @Test
+    public void uploadInvalidSpdxVexTest() {
+        initializeWithPermissions(Permissions.VULNERABILITY_ANALYSIS_UPDATE);
+        final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
+
+        final String encodedVex =
+                Base64.getEncoder().encodeToString(/* language=JSON */ """
+                {
+                  "spdxVersion": "SPDX-2.3",
+                  "SPDXID": "SPDXRef-DOCUMENT",
+                  "name": "acme-app"
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+
+        final Response response = jersey.target(V1_VEX)
+                .request()
+                .header(X_API_KEY, apiKey)
+                .put(Entity.json(/* language=JSON */ """
+                        {
+                          "project": "%s",
+                          "vex": "%s"
+                        }
+                        """.formatted(project.getUuid(), encodedVex)));
+
+        assertThat(response.getStatus()).isEqualTo(400);
+        assertThatJson(getPlainTextBody(response)).inPath("$.detail").isEqualTo("Schema validation failed");
+        verify(DEX_ENGINE_MOCK, never()).createRun(ArgumentMatchers.<CreateWorkflowRunRequest<?>>any());
     }
 
     @Test

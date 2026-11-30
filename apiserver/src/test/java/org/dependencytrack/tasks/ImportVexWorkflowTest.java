@@ -32,8 +32,15 @@ import org.dependencytrack.dex.testing.WorkflowTestExtension;
 import org.dependencytrack.filestorage.api.FileStorage;
 import org.dependencytrack.filestorage.memory.MemoryFileStorage;
 import org.dependencytrack.filestorage.proto.v1.FileMetadata;
+import org.dependencytrack.model.AnalysisJustification;
+import org.dependencytrack.model.AnalysisState;
+import org.dependencytrack.model.Component;
 import org.dependencytrack.model.Project;
+import org.dependencytrack.model.Severity;
+import org.dependencytrack.model.Vulnerability;
 import org.dependencytrack.notification.NotificationScope;
+import org.dependencytrack.persistence.jdbi.FindingAnalysisDao;
+import org.dependencytrack.persistence.jdbi.FindingAnalysisDao.AnalysisTrail;
 import org.dependencytrack.proto.internal.workflow.v1.DeleteFilesArgument;
 import org.dependencytrack.proto.internal.workflow.v1.ImportVexArg;
 import org.junit.jupiter.api.BeforeEach;
@@ -41,6 +48,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
 import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Paths;
@@ -59,6 +67,7 @@ import static org.dependencytrack.notification.NotificationTestUtil.createCatchA
 import static org.dependencytrack.notification.NotificationTestUtil.getNotificationOutbox;
 import static org.dependencytrack.notification.proto.v1.Group.GROUP_VEX_CONSUMED;
 import static org.dependencytrack.notification.proto.v1.Group.GROUP_VEX_PROCESSED;
+import static org.dependencytrack.persistence.jdbi.JdbiFactory.withJdbiHandle;
 
 class ImportVexWorkflowTest extends PersistenceCapableTest {
 
@@ -114,6 +123,77 @@ class ImportVexWorkflowTest extends PersistenceCapableTest {
                 .anySatisfy(notification -> assertThat(notification.getGroup()).isEqualTo(GROUP_VEX_PROCESSED));
 
         assertThatThrownBy(() -> fileStorage.get(vexFileMetadata)).isInstanceOf(NoSuchFileException.class);
+    }
+
+    @Test
+    void shouldApplyVexStatementsOfSpdxDocument() throws Exception {
+        final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
+
+        final var component = new Component();
+        component.setProject(project);
+        component.setName("busybox");
+        component.setVersion("1.36.1");
+        qm.persist(component);
+
+        final var vuln = new Vulnerability();
+        vuln.setVulnId("CVE-2099-0001");
+        vuln.setSource(Vulnerability.Source.NVD);
+        vuln.setSeverity(Severity.HIGH);
+        qm.persist(vuln);
+        qm.addVulnerability(vuln, component, "none");
+
+        final var vexFileMetadata = fileStorage.store(
+                "test/%s-%s".formatted(ImportVexWorkflowTest.class.getSimpleName(), UUID.randomUUID()),
+                new ByteArrayInputStream(/* language=JSON */ """
+                        {
+                          "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+                          "@graph": [
+                            {
+                              "type": "software_Package",
+                              "spdxId": "https://example.com/recipe/busybox",
+                              "name": "busybox",
+                              "software_packageVersion": "1.36.1"
+                            },
+                            {
+                              "type": "security_Vulnerability",
+                              "spdxId": "https://example.com/vulnerability/CVE-2099-0001",
+                              "externalIdentifier": [
+                                {"type": "ExternalIdentifier", "externalIdentifierType": "cve", "identifier": "CVE-2099-0001"}
+                              ]
+                            },
+                            {
+                              "type": "security_VexNotAffectedVulnAssessmentRelationship",
+                              "spdxId": "https://example.com/vex/not-affected",
+                              "relationshipType": "doesNotAffect",
+                              "from": "https://example.com/vulnerability/CVE-2099-0001",
+                              "to": ["https://example.com/recipe/busybox"],
+                              "security_justificationType": "vulnerableCodeNotPresent",
+                              "security_impactStatement": "Ubuntu specific code"
+                            }
+                          ]
+                        }
+                        """.getBytes(StandardCharsets.UTF_8)));
+
+        final var runId = startWorkflow(project, vexFileMetadata);
+        workflowTest.awaitRunStatus(runId, WorkflowRunStatus.COMPLETED);
+
+        final AnalysisTrail analysis = withJdbiHandle(
+                handle -> handle.attach(FindingAnalysisDao.class).getTrail(component.getId(), vuln.getId()));
+        assertThat(analysis)
+                .extracting(
+                        AnalysisTrail::state,
+                        AnalysisTrail::justification,
+                        AnalysisTrail::details,
+                        AnalysisTrail::suppressed)
+                .containsExactly(
+                        AnalysisState.NOT_AFFECTED,
+                        AnalysisJustification.CODE_NOT_PRESENT,
+                        "Ubuntu specific code",
+                        true);
+
+        assertThat(getNotificationOutbox())
+                .anySatisfy(notification -> assertThat(notification.getGroup()).isEqualTo(GROUP_VEX_CONSUMED))
+                .anySatisfy(notification -> assertThat(notification.getGroup()).isEqualTo(GROUP_VEX_PROCESSED));
     }
 
     @Test

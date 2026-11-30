@@ -24,6 +24,7 @@ import org.cyclonedx.model.Dependency;
 import org.cyclonedx.model.ExternalReference;
 import org.cyclonedx.model.Hash;
 import org.cyclonedx.model.Property;
+import org.cyclonedx.model.vulnerability.Vulnerability;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -558,6 +559,270 @@ class SpdxBomConverterTest {
         assertThat(dependencyGraph(bom))
                 .containsExactly(
                         Map.entry("https://example.com/package/app", List.of("https://example.com/package/lodash")));
+    }
+
+    @Test
+    void shouldConvertVexRelationshipsOfSpdx3Document() throws Exception {
+        final ConvertedBom convertedBom = SpdxBomConverter.convert(
+                /* language=JSON */ """
+                {
+                  "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+                  "@graph": [
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/recipe/busybox",
+                      "name": "busybox",
+                      "software_packageVersion": "1.36.1",
+                      "software_primaryPurpose": "specification"
+                    },
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/package/busybox",
+                      "name": "busybox",
+                      "software_packageVersion": "1.36.1",
+                      "software_primaryPurpose": "install"
+                    },
+                    {
+                      "type": "LifecycleScopedRelationship",
+                      "spdxId": "https://example.com/relationship/generates",
+                      "relationshipType": "generates",
+                      "scope": "build",
+                      "from": "https://example.com/recipe/busybox",
+                      "to": ["https://example.com/package/busybox"]
+                    },
+                    {
+                      "type": "security_Vulnerability",
+                      "spdxId": "https://example.com/vulnerability/1",
+                      "externalIdentifier": [
+                        {"type": "ExternalIdentifier", "externalIdentifierType": "securityOther", "identifier": "ACME-1"},
+                        {"type": "ExternalIdentifier", "externalIdentifierType": "cve", "identifier": "CVE-2099-0001"}
+                      ]
+                    },
+                    {
+                      "type": "security_Vulnerability",
+                      "spdxId": "https://example.com/vulnerability/2",
+                      "externalIdentifier": [
+                        {"type": "ExternalIdentifier", "externalIdentifierType": "cve", "identifier": "CVE-2099-0002"}
+                      ]
+                    },
+                    {
+                      "type": "security_Vulnerability",
+                      "spdxId": "https://example.com/vulnerability/3",
+                      "externalIdentifier": [
+                        {"type": "ExternalIdentifier", "externalIdentifierType": "cve", "identifier": "CVE-2099-0003"}
+                      ]
+                    },
+                    {
+                      "type": "security_Vulnerability",
+                      "spdxId": "https://example.com/vulnerability/4",
+                      "name": "ACME-2099-0004"
+                    },
+                    {
+                      "type": "security_VexNotAffectedVulnAssessmentRelationship",
+                      "spdxId": "https://example.com/vex/not-affected",
+                      "relationshipType": "doesNotAffect",
+                      "from": "https://example.com/vulnerability/1",
+                      "to": ["https://example.com/recipe/busybox"],
+                      "security_justificationType": "vulnerableCodeNotPresent",
+                      "security_statusNotes": "not-applicable-platform",
+                      "security_impactStatement": "Ubuntu specific code"
+                    },
+                    {
+                      "type": "security_VexNotAffectedVulnAssessmentRelationship",
+                      "spdxId": "https://example.com/vex/not-affected-file",
+                      "relationshipType": "doesNotAffect",
+                      "from": "https://example.com/vulnerability/1",
+                      "to": ["https://example.com/file/busybox"]
+                    },
+                    {
+                      "type": "security_VexFixedVulnAssessmentRelationship",
+                      "spdxId": "https://example.com/vex/fixed",
+                      "relationshipType": "fixedIn",
+                      "from": "https://example.com/vulnerability/2",
+                      "to": ["https://example.com/recipe/busybox"],
+                      "security_statusNotes": "fix-file-included"
+                    },
+                    {
+                      "type": "security_VexFixedVulnAssessmentRelationship",
+                      "spdxId": "https://example.com/vex/fixed-assessed-element",
+                      "relationshipType": "fixedIn",
+                      "from": "https://example.com/vulnerability/4",
+                      "to": ["https://example.com/recipe/busybox"],
+                      "security_assessedElement": "https://example.com/package/busybox"
+                    },
+                    {
+                      "type": "security_VexNotAffectedVulnAssessmentRelationship",
+                      "spdxId": "https://example.com/vex/withdrawn",
+                      "relationshipType": "doesNotAffect",
+                      "from": "https://example.com/vulnerability/3",
+                      "to": ["https://example.com/recipe/busybox"],
+                      "security_withdrawnTime": "2024-02-01T00:00:00Z"
+                    },
+                    {
+                      "type": "security_VexAffectedVulnAssessmentRelationship",
+                      "spdxId": "https://example.com/vex/affected",
+                      "relationshipType": "affects",
+                      "from": "https://example.com/vulnerability/3",
+                      "to": ["https://example.com/recipe/busybox"],
+                      "security_actionStatement": "Upgrade to 1.37.0"
+                    },
+                    {
+                      "type": "security_VexUnderInvestigationVulnAssessmentRelationship",
+                      "spdxId": "https://example.com/vex/under-investigation",
+                      "relationshipType": "underInvestigationFor",
+                      "from": "https://example.com/vulnerability/3",
+                      "to": ["https://example.com/recipe/busybox"]
+                    }
+                  ]
+                }
+                """.getBytes(StandardCharsets.UTF_8), BomFormat.SPDX_3_JSON_LD);
+
+        assertThat(convertedBom.bom().getVulnerabilities())
+                .extracting(
+                        Vulnerability::getId,
+                        vuln -> vuln.getSource() != null ? vuln.getSource().getName() : null,
+                        vuln -> vuln.getAnalysis().getState(),
+                        vuln -> vuln.getAnalysis().getJustification(),
+                        vuln -> vuln.getAnalysis().getDetail(),
+                        SpdxBomConverterTest::affectedRefs)
+                .containsExactly(
+                        tuple(
+                                "CVE-2099-0001",
+                                "NVD",
+                                Vulnerability.Analysis.State.NOT_AFFECTED,
+                                Vulnerability.Analysis.Justification.CODE_NOT_PRESENT,
+                                "not-applicable-platform\nUbuntu specific code",
+                                List.of("https://example.com/recipe/busybox")),
+                        tuple(
+                                "CVE-2099-0002",
+                                "NVD",
+                                Vulnerability.Analysis.State.RESOLVED,
+                                null,
+                                "fix-file-included",
+                                List.of("https://example.com/recipe/busybox")),
+                        // Withdrawn, affects, and under investigation statements of CVE-2099-0003 are not imported.
+                        tuple(
+                                "ACME-2099-0004",
+                                null,
+                                Vulnerability.Analysis.State.RESOLVED,
+                                null,
+                                null,
+                                List.of("https://example.com/package/busybox")));
+    }
+
+    @Test
+    void shouldApplyFixedCvesOfYoctoRecipe() throws Exception {
+        final Bom bom = SpdxBomConverter.convert(
+                        /* language=JSON */ """
+                {
+                  "spdxVersion": "SPDX-2.2",
+                  "SPDXID": "SPDXRef-DOCUMENT",
+                  "name": "busybox",
+                  "documentNamespace": "https://example.com/busybox",
+                  "packages": [
+                    {"SPDXID": "SPDXRef-Package-busybox", "name": "busybox", "versionInfo": "1.36.1"},
+                    {
+                      "SPDXID": "SPDXRef-Recipe-busybox",
+                      "name": "busybox",
+                      "versionInfo": "1.36.1",
+                      "sourceInfo": "CVEs fixed: CVE-2099-0001 CVE-2099-0002",
+                      "externalRefs": [
+                        {
+                          "referenceCategory": "SECURITY",
+                          "referenceType": "http://spdx.org/rdf/references/cpe23Type",
+                          "referenceLocator": "cpe:2.3:*:*:busybox:1.36.1:*:*:*:*:*:*:*"
+                        }
+                      ]
+                    }
+                  ],
+                  "relationships": [
+                    {
+                      "spdxElementId": "SPDXRef-DOCUMENT",
+                      "relationshipType": "DESCRIBES",
+                      "relatedSpdxElement": "SPDXRef-Package-busybox"
+                    },
+                    {
+                      "spdxElementId": "SPDXRef-Package-busybox",
+                      "relationshipType": "GENERATED_FROM",
+                      "relatedSpdxElement": "SPDXRef-Recipe-busybox"
+                    }
+                  ]
+                }
+                """.getBytes(StandardCharsets.UTF_8), BomFormat.SPDX_2_JSON)
+                .bom();
+
+        // The described package is the project, and the recipe it was built from a component.
+        // The statements of the recipe apply to the component.
+        assertThat(bom.getComponents())
+                .extracting(Component::getBomRef)
+                .containsExactly("https://example.com/busybox#SPDXRef-Recipe-busybox");
+        assertThat(bom.getVulnerabilities())
+                .extracting(
+                        Vulnerability::getId,
+                        vuln -> vuln.getSource().getName(),
+                        vuln -> vuln.getAnalysis().getState(),
+                        vuln -> vuln.getAnalysis().getDetail(),
+                        SpdxBomConverterTest::affectedRefs)
+                .containsExactly(
+                        tuple(
+                                "CVE-2099-0001",
+                                "NVD",
+                                Vulnerability.Analysis.State.RESOLVED,
+                                "Fixed according to the SPDX document (sourceInfo: CVEs fixed)",
+                                List.of("https://example.com/busybox#SPDXRef-Recipe-busybox")),
+                        tuple(
+                                "CVE-2099-0002",
+                                "NVD",
+                                Vulnerability.Analysis.State.RESOLVED,
+                                "Fixed according to the SPDX document (sourceInfo: CVEs fixed)",
+                                List.of("https://example.com/busybox#SPDXRef-Recipe-busybox")));
+    }
+
+    @Test
+    void shouldApplyStatementsAboutDescribedPackageToWholeProject() throws Exception {
+        final Bom bom = SpdxBomConverter.convert(
+                        /* language=JSON */ """
+                        {
+                          "spdxVersion": "SPDX-2.3",
+                          "SPDXID": "SPDXRef-DOCUMENT",
+                          "documentNamespace": "https://example.com/ns",
+                          "documentDescribes": ["SPDXRef-app"],
+                          "packages": [
+                            {"SPDXID": "SPDXRef-app", "name": "app", "sourceInfo": "cves fixed: cve-2099-0001"},
+                            {"SPDXID": "SPDXRef-lib", "name": "lib"}
+                          ]
+                        }
+                        """.getBytes(StandardCharsets.UTF_8), BomFormat.SPDX_2_JSON)
+                .bom();
+
+        // Statements about the metadata component apply to every component of the project, as in CycloneDX VEX.
+        assertThat(bom.getMetadata().getComponent().getBomRef()).isEqualTo("https://example.com/ns#SPDXRef-app");
+        assertThat(bom.getVulnerabilities())
+                .extracting(Vulnerability::getId, SpdxBomConverterTest::affectedRefs)
+                .containsExactly(tuple("CVE-2099-0001", List.of("https://example.com/ns#SPDXRef-app")));
+    }
+
+    @Test
+    void shouldNotAddVulnerabilitiesWhenDocumentHasNoVulnerabilityStatements() throws Exception {
+        final ConvertedBom convertedBom = SpdxBomConverter.convert(
+                /* language=JSON */ """
+                {
+                  "spdxVersion": "SPDX-2.3",
+                  "SPDXID": "SPDXRef-DOCUMENT",
+                  "documentNamespace": "https://example.com/ns",
+                  "packages": [
+                    {"SPDXID": "SPDXRef-a", "name": "a", "sourceInfo": "built from git"}
+                  ]
+                }
+                """.getBytes(StandardCharsets.UTF_8), BomFormat.SPDX_2_JSON);
+
+        assertThat(convertedBom.bom().getVulnerabilities()).isNull();
+    }
+
+    private static List<String> affectedRefs(Vulnerability vulnerability) {
+        return vulnerability.getAffects().stream()
+                .map(Vulnerability.Affect::getRef)
+                .toList();
     }
 
     private static Map<String, List<String>> dependencyGraph(Bom bom) {
