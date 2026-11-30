@@ -22,6 +22,7 @@ import alpine.model.IConfigProperty;
 import alpine.server.filters.ApiFilter;
 import alpine.server.filters.AuthFeature;
 import com.fasterxml.jackson.core.StreamReadConstraints;
+import com.github.luben.zstd.ZstdOutputStream;
 import net.javacrumbs.jsonunit.core.Option;
 import org.dependencytrack.JerseyTestExtension;
 import org.dependencytrack.ResourceTest;
@@ -65,12 +66,14 @@ import jakarta.ws.rs.client.Entity;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.Supplier;
+import java.util.zip.GZIPOutputStream;
 
 import static net.javacrumbs.jsonunit.assertj.JsonAssertions.assertThatJson;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -375,20 +378,73 @@ public class VexResourceTest extends ResourceTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    public void uploadSpdxVexShouldStoreDocumentWithMediaTypeTest() throws Exception {
+    public void uploadCompressedSpdxVexShouldStoreDecompressedDocumentWithMediaTypeTest() throws Exception {
+        initializeWithPermissions(Permissions.VULNERABILITY_ANALYSIS_UPDATE);
+        final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
+
+        final var compressedDocument = new ByteArrayOutputStream();
+        try (final var gzipOutputStream = new GZIPOutputStream(compressedDocument)) {
+            gzipOutputStream.write(/* language=JSON */ """
+                    {
+                      "spdxVersion": "SPDX-2.3",
+                      "dataLicense": "CC0-1.0",
+                      "SPDXID": "SPDXRef-DOCUMENT",
+                      "name": "acme-app",
+                      "documentNamespace": "https://example.com/spdx/acme-app",
+                      "creationInfo": {
+                        "created": "2024-01-02T03:04:05Z",
+                        "creators": ["Tool: acme-sbom-tool"]
+                      },
+                      "packages": [
+                        {
+                          "SPDXID": "SPDXRef-Package-busybox",
+                          "name": "busybox",
+                          "downloadLocation": "NOASSERTION",
+                          "sourceInfo": "CVEs fixed: CVE-2099-0001"
+                        }
+                      ]
+                    }
+                    """.getBytes(StandardCharsets.UTF_8));
+        }
+
+        final Response response = jersey.target(V1_VEX)
+                .request()
+                .header(X_API_KEY, apiKey)
+                .put(Entity.json(
+                        /* language=JSON */ """
+                        {
+                          "project": "%s",
+                          "vex": "%s"
+                        }
+                        """.formatted(
+                                        project.getUuid(),
+                                        Base64.getEncoder().encodeToString(compressedDocument.toByteArray()))));
+        assertThat(response.getStatus()).isEqualTo(200);
+
+        final ArgumentCaptor<CreateWorkflowRunRequest<ImportVexArg>> runRequestCaptor =
+                ArgumentCaptor.forClass(CreateWorkflowRunRequest.class);
+        verify(DEX_ENGINE_MOCK).createRun(runRequestCaptor.capture());
+        assertThat(runRequestCaptor.getValue().argument().getVexFileMetadata().getMediaType())
+                .isEqualTo("application/spdx+json");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"application/zstd", "application/octet-stream"})
+    public void uploadZstdCompressedSpdxVexStartingWithSkippableFrameViaPostTest(String partMediaType)
+            throws Exception {
         initializeWithPermissions(Permissions.VULNERABILITY_ANALYSIS_UPDATE);
         final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
 
         final byte[] spdxDocument = /* language=JSON */ """
                 {
-                  "spdxVersion": "SPDX-2.3",
+                  "spdxVersion": "SPDX-2.2",
                   "dataLicense": "CC0-1.0",
                   "SPDXID": "SPDXRef-DOCUMENT",
-                  "name": "acme-app",
-                  "documentNamespace": "https://example.com/spdx/acme-app",
+                  "name": "busybox",
+                  "documentNamespace": "http://spdx.org/spdxdocs/busybox",
                   "creationInfo": {
                     "created": "2024-01-02T03:04:05Z",
-                    "creators": ["Tool: acme-sbom-tool"]
+                    "creators": ["Tool: OpenEmbedded Core create-spdx.bbclass"]
                   },
                   "packages": [
                     {
@@ -401,24 +457,25 @@ public class VexResourceTest extends ResourceTest {
                 }
                 """.getBytes(StandardCharsets.UTF_8);
 
-        final Response response = jersey.target(V1_VEX)
+        // Some zstd encoders, like the one of the Yocto Project, start with a skippable frame (magic 0x184D2A50).
+        final var compressed = new ByteArrayOutputStream();
+        compressed.write(new byte[] {0x50, 0x2A, 0x4D, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+        try (final var zstdOutputStream = new ZstdOutputStream(compressed)) {
+            zstdOutputStream.write(spdxDocument);
+        }
+
+        final var multiPart = new FormDataMultiPart()
+                .field("project", project.getUuid().toString())
+                .field("vex", compressed.toByteArray(), MediaType.valueOf(partMediaType));
+
+        final var client = ClientBuilder.newClient(
+                new ClientConfig().register(MultiPartFeature.class).connectorProvider(new HttpUrlConnectorProvider()));
+        final Response response = client.target(jersey.target(V1_VEX).getUri())
                 .request()
                 .header(X_API_KEY, apiKey)
-                .put(Entity.json(
-                        /* language=JSON */ """
-                        {
-                          "project": "%s",
-                          "vex": "%s"
-                        }
-                        """.formatted(
-                                        project.getUuid(), Base64.getEncoder().encodeToString(spdxDocument))));
-        assertThat(response.getStatus()).isEqualTo(200);
+                .post(Entity.entity(multiPart, multiPart.getMediaType()));
 
-        final ArgumentCaptor<CreateWorkflowRunRequest<ImportVexArg>> runRequestCaptor =
-                ArgumentCaptor.forClass(CreateWorkflowRunRequest.class);
-        verify(DEX_ENGINE_MOCK).createRun(runRequestCaptor.capture());
-        assertThat(runRequestCaptor.getValue().argument().getVexFileMetadata().getMediaType())
-                .isEqualTo("application/spdx+json");
+        assertThat(response.getStatus()).as(() -> getPlainTextBody(response)).isEqualTo(200);
     }
 
     @Test

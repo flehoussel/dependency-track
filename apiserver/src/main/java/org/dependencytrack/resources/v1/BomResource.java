@@ -154,6 +154,9 @@ public class BomResource extends AbstractApiResource {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(BomResource.class);
     private static final String DEFAULT_EXPORT_VERSION = "1.5";
+    private static final byte[] GZIP_MAGIC = {(byte) 0x1F, (byte) 0x8B};
+    private static final byte[] ZSTD_MAGIC = {(byte) 0x28, (byte) 0xB5, (byte) 0x2F, (byte) 0xFD};
+    private static final byte[] ZSTD_SKIPPABLE_FRAME_MAGIC_SUFFIX = {(byte) 0x2A, (byte) 0x4D, (byte) 0x18};
 
     @Inject
     private DexEngine dexEngine;
@@ -847,7 +850,8 @@ public class BomResource extends AbstractApiResource {
 
     // todo: make option to combine all the bom data so components are reconciled in a single pass.
     // todo: https://github.com/DependencyTrack/dependency-track/issues/130
-    private Response processUpload(ProjectInfo project, byte[] bomBytes) {
+    private Response processUpload(ProjectInfo project, byte[] uploadedBytes) {
+        final byte[] bomBytes = decompressIfNeeded(uploadedBytes, ConfigKeys.BOM_UPLOAD_MAX_SIZE_BYTES);
         final BomFormat bomFormat = BomFormatDetector.detect(bomBytes);
         validateBom(bomBytes, bomFormat, project.tagNames(), project.uuid());
 
@@ -914,16 +918,62 @@ public class BomResource extends AbstractApiResource {
         return bytes;
     }
 
-    /// Validates an uploaded VEX document.
+    /// Prepares an uploaded VEX document for import.
     ///
     /// VEX documents are CycloneDX, or SPDX documents whose VEX statements are converted to CycloneDX on import.
-    static void validate(byte[] vexBytes, Project project) {
+    ///
+    /// @return The VEX document, decompressed if it was gzip or zstd compressed.
+    static byte[] decompressAndValidateVex(byte[] uploadedBytes, Project project) {
+        final byte[] vexBytes = decompressIfNeeded(uploadedBytes, ConfigKeys.VEX_UPLOAD_MAX_SIZE_BYTES);
         final List<String> tagNames = project.getTags() != null
                 ? project.getTags().stream()
                         .map(org.dependencytrack.model.Tag::getName)
                         .toList()
                 : List.of();
         validateBom(vexBytes, BomFormatDetector.detect(vexBytes), tagNames, project.getUuid());
+        return vexBytes;
+    }
+
+    /// Decompresses gzip or zstd compressed uploads.
+    ///
+    /// Clients cannot always declare the compression, e.g. for Base64 encoded uploads,
+    /// or compressed files uploaded without a matching content type.
+    private static byte[] decompressIfNeeded(byte[] bytes, String maxSizeConfigKey) {
+        final boolean isGzip = startsWith(bytes, GZIP_MAGIC);
+        final boolean isZstd = startsWith(bytes, ZSTD_MAGIC) || startsWithZstdSkippableFrame(bytes);
+        if (!isGzip && !isZstd) {
+            return bytes;
+        }
+
+        try (final InputStream decompressingStream = isGzip
+                        ? new GZIPInputStream(new ByteArrayInputStream(bytes))
+                        : new ZstdInputStream(new ByteArrayInputStream(bytes));
+                final var byteOrderMarkInputStream = BOMInputStream.builder()
+                        .setInputStream(decompressingStream)
+                        .get()) {
+            return readUpload(byteOrderMarkInputStream, maxSizeConfigKey);
+        } catch (IOException e) {
+            throw new WebApplicationException(
+                    e,
+                    new ProblemDetails(
+                                    400,
+                                    "The uploaded BOM could not be decompressed",
+                                    "The uploaded BOM looks %s compressed, but decompression failed"
+                                            .formatted(isGzip ? "gzip" : "zstd"))
+                            .toResponse());
+        }
+    }
+
+    /// Zstd streams may start with a skippable frame instead of a data frame, as those of the Yocto Project do.
+    /// Skippable frames use the magic numbers `0x184D2A50` to `0x184D2A5F`, stored in little-endian order.
+    private static boolean startsWithZstdSkippableFrame(byte[] bytes) {
+        return bytes.length >= 4
+                && (bytes[0] & 0xF0) == 0x50
+                && Arrays.equals(bytes, 1, 4, ZSTD_SKIPPABLE_FRAME_MAGIC_SUFFIX, 0, 3);
+    }
+
+    private static boolean startsWith(byte[] bytes, byte[] prefix) {
+        return bytes.length >= prefix.length && Arrays.equals(bytes, 0, prefix.length, prefix, 0, prefix.length);
     }
 
     private static void validateBom(

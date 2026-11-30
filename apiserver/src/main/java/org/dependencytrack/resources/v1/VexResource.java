@@ -355,8 +355,7 @@ public class VexResource extends AbstractApiResource {
                         .build();
             }
             final byte[] decoded = Base64.getDecoder().decode(encodedVexData);
-            BomResource.validate(decoded, project);
-            return startVexImport(project, decoded);
+            return startVexImport(project, BomResource.decompressAndValidateVex(decoded, project));
         } else {
             return Response.status(Response.Status.NOT_FOUND)
                     .entity("The project could not be found.")
@@ -380,8 +379,7 @@ public class VexResource extends AbstractApiResource {
                 try (InputStream in = bodyPartEntity.getInputStream()) {
                     final byte[] content = BomResource.readUpload(
                             BOMInputStream.builder().setInputStream(in).get(), ConfigKeys.VEX_UPLOAD_MAX_SIZE_BYTES);
-                    BomResource.validate(content, project);
-                    return startVexImport(project, content);
+                    return startVexImport(project, BomResource.decompressAndValidateVex(content, project));
                 } catch (IOException e) {
                     return Response.status(Response.Status.BAD_REQUEST).build();
                 }
