@@ -239,10 +239,17 @@ final class Spdx3Converter {
 
         addVulnerabilityAssessments(assembler);
 
+        final boolean buildSbom = isBuildSbom();
+        final Set<String> rootRefs = rootRefs(document);
         int packagesWithAmbiguousIdentity = 0;
         for (final JsonNode pkg : packages) {
             final String ref = idOf(pkg);
             if (ref == null) {
+                continue;
+            }
+
+            // Build SBOMs describe the source archives a build uses. They carry no identity to match vulnerabilities.
+            if (buildSbom && !rootRefs.contains(ref) && "source".equals(textOrNull(pkg, "software_primaryPurpose"))) {
                 continue;
             }
 
@@ -283,9 +290,14 @@ final class Spdx3Converter {
             assembler.addComponent(component);
         }
 
-        for (final String rootRef : rootRefs(document)) {
+        for (final String rootRef : rootRefs) {
             assembler.addRootRef(rootRef);
         }
+
+        // Build SBOMs also describe the inputs of the build, like recipes and build tools.
+        // Packages of the artifact are required, the others are kept as excluded.
+        assembler.setPruneUnreachable(buildSbom);
+        assembler.setKeepUnreachableAsExcluded(buildSbom);
 
         if (packagesWithAmbiguousIdentity > 0) {
             LOGGER.info(
@@ -360,6 +372,13 @@ final class Spdx3Converter {
         }
 
         return statements.isEmpty() ? null : String.join("\n", statements);
+    }
+
+    private boolean isBuildSbom() {
+        return collections.stream()
+                .filter(collection -> "software_Sbom".equals(typeOf(collection)))
+                .flatMap(sbom -> arrayOf(sbom.get("software_sbomType")).stream())
+                .anyMatch(sbomType -> "build".equals(sbomType.asText()));
     }
 
     /// Resolves the packages that the document is about.

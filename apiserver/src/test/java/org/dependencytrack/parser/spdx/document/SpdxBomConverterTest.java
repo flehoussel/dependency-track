@@ -750,6 +750,323 @@ class SpdxBomConverterTest {
     }
 
     @Test
+    void shouldKeepBuildToolsOfSpdx3BuildSbomAsExcludedComponents() throws Exception {
+        // Mirrors the SPDX 3 documents of the Yocto Project: the image (rootfs) only contains files,
+        // and the packages installed in it contain the same files. Recipes and sources are build inputs.
+        final ConvertedBom convertedBom = SpdxBomConverter.convert(
+                /* language=JSON */ """
+                {
+                  "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+                  "@graph": [
+                    {
+                      "type": "SpdxDocument",
+                      "spdxId": "https://example.com/document",
+                      "rootElement": ["https://example.com/sbom"]
+                    },
+                    {
+                      "type": "software_Sbom",
+                      "spdxId": "https://example.com/sbom",
+                      "software_sbomType": ["build"],
+                      "rootElement": ["https://example.com/rootfs/acme-image", "https://example.com/image/acme-image.wic"]
+                    },
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/rootfs/acme-image",
+                      "name": "acme-image",
+                      "software_primaryPurpose": "archive"
+                    },
+                    {
+                      "type": "software_File",
+                      "spdxId": "https://example.com/image/acme-image.wic",
+                      "name": "acme-image.wic"
+                    },
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/package/busybox",
+                      "name": "busybox",
+                      "software_packageVersion": "1.36.1",
+                      "software_primaryPurpose": "install"
+                    },
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/package/libc6",
+                      "name": "libc6",
+                      "software_packageVersion": "2.39",
+                      "software_primaryPurpose": "install"
+                    },
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/recipe/busybox",
+                      "name": "busybox",
+                      "software_packageVersion": "1.36.1",
+                      "software_primaryPurpose": "specification"
+                    },
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/recipe/gcc",
+                      "name": "gcc",
+                      "software_packageVersion": "14.2.0",
+                      "software_primaryPurpose": "specification"
+                    },
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/source/busybox-1.36.1.tar.bz2",
+                      "name": "busybox-1.36.1.tar.bz2",
+                      "software_primaryPurpose": "source"
+                    },
+                    {
+                      "type": "Relationship",
+                      "spdxId": "https://example.com/relationship/rootfs-contains",
+                      "relationshipType": "contains",
+                      "from": "https://example.com/rootfs/acme-image",
+                      "to": ["https://example.com/rootfs-file/bin/busybox", "https://example.com/rootfs-file/lib/libc.so.6"]
+                    },
+                    {
+                      "type": "Relationship",
+                      "spdxId": "https://example.com/relationship/busybox-contains",
+                      "relationshipType": "contains",
+                      "from": "https://example.com/package/busybox",
+                      "to": ["https://example.com/rootfs-file/bin/busybox"]
+                    },
+                    {
+                      "type": "Relationship",
+                      "spdxId": "https://example.com/relationship/libc6-contains",
+                      "relationshipType": "contains",
+                      "from": "https://example.com/package/libc6",
+                      "to": ["https://example.com/rootfs-file/lib/libc.so.6"]
+                    },
+                    {
+                      "type": "LifecycleScopedRelationship",
+                      "spdxId": "https://example.com/relationship/busybox-runtime",
+                      "relationshipType": "dependsOn",
+                      "scope": "runtime",
+                      "from": "https://example.com/package/busybox",
+                      "to": ["https://example.com/package/libc6"]
+                    },
+                    {
+                      "type": "LifecycleScopedRelationship",
+                      "spdxId": "https://example.com/relationship/recipe-build",
+                      "relationshipType": "dependsOn",
+                      "scope": "build",
+                      "from": "https://example.com/recipe/busybox",
+                      "to": ["https://example.com/recipe/gcc"]
+                    },
+                    {
+                      "type": "LifecycleScopedRelationship",
+                      "spdxId": "https://example.com/relationship/generates",
+                      "relationshipType": "generates",
+                      "scope": "build",
+                      "from": "https://example.com/recipe/busybox",
+                      "to": ["https://example.com/package/busybox"]
+                    },
+                    {
+                      "type": "LifecycleScopedRelationship",
+                      "spdxId": "https://example.com/relationship/build-input",
+                      "relationshipType": "hasInput",
+                      "scope": "build",
+                      "from": "https://example.com/build/busybox",
+                      "to": ["https://example.com/source/busybox-1.36.1.tar.bz2"]
+                    }
+                  ]
+                }
+                """.getBytes(StandardCharsets.UTF_8), BomFormat.SPDX_3_JSON_LD);
+
+        final Bom bom = convertedBom.bom();
+        assertThat(bom.getMetadata().getComponent().getBomRef()).isEqualTo("https://example.com/rootfs/acme-image");
+        // Installed packages are required. Build tools are excluded. The busybox recipe has the identity
+        // of the installed busybox package, and the source archive has no identity, so both are dropped.
+        assertThat(bom.getComponents())
+                .extracting(Component::getBomRef, Component::getScope)
+                .containsExactlyInAnyOrder(
+                        tuple("https://example.com/package/busybox", Component.Scope.REQUIRED),
+                        tuple("https://example.com/package/libc6", Component.Scope.REQUIRED),
+                        tuple("https://example.com/recipe/gcc", Component.Scope.EXCLUDED));
+        assertThat(dependencyGraph(bom))
+                .containsOnly(
+                        Map.entry(
+                                "https://example.com/rootfs/acme-image",
+                                List.of("https://example.com/package/busybox", "https://example.com/package/libc6")),
+                        Map.entry("https://example.com/package/busybox", List.of("https://example.com/package/libc6")));
+    }
+
+    @Test
+    void shouldNotMakeRootsOfSpdx3BuildSbomDependOnEachOther() throws Exception {
+        final ConvertedBom convertedBom = SpdxBomConverter.convert(
+                /* language=JSON */ """
+                {
+                  "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+                  "@graph": [
+                    {
+                      "type": "software_Sbom",
+                      "spdxId": "https://example.com/sbom",
+                      "software_sbomType": ["build"],
+                      "rootElement": ["https://example.com/rootfs/image-a", "https://example.com/rootfs/image-b"]
+                    },
+                    {"type": "software_Package", "spdxId": "https://example.com/rootfs/image-a", "name": "image-a"},
+                    {"type": "software_Package", "spdxId": "https://example.com/rootfs/image-b", "name": "image-b"},
+                    {"type": "software_Package", "spdxId": "https://example.com/package/base-files", "name": "base-files"},
+                    {
+                      "type": "Relationship",
+                      "spdxId": "https://example.com/relationship/a-contains",
+                      "relationshipType": "contains",
+                      "from": "https://example.com/rootfs/image-a",
+                      "to": ["https://example.com/rootfs-file/etc/os-release"]
+                    },
+                    {
+                      "type": "Relationship",
+                      "spdxId": "https://example.com/relationship/b-contains",
+                      "relationshipType": "contains",
+                      "from": "https://example.com/rootfs/image-b",
+                      "to": ["https://example.com/rootfs-file/etc/os-release"]
+                    },
+                    {
+                      "type": "Relationship",
+                      "spdxId": "https://example.com/relationship/base-files-contains",
+                      "relationshipType": "contains",
+                      "from": "https://example.com/package/base-files",
+                      "to": ["https://example.com/rootfs-file/etc/os-release"]
+                    }
+                  ]
+                }
+                """.getBytes(StandardCharsets.UTF_8), BomFormat.SPDX_3_JSON_LD);
+
+        assertThat(dependencyGraph(convertedBom.bom()))
+                .containsOnly(
+                        Map.entry(
+                                "urn:spdx-document",
+                                List.of("https://example.com/rootfs/image-a", "https://example.com/rootfs/image-b")),
+                        Map.entry(
+                                "https://example.com/rootfs/image-a",
+                                List.of("https://example.com/package/base-files")),
+                        Map.entry(
+                                "https://example.com/rootfs/image-b",
+                                List.of("https://example.com/package/base-files")));
+    }
+
+    @Test
+    void shouldApplyVexOfSpdx3BuildSbomToComponentsKeptInBom() throws Exception {
+        final ConvertedBom convertedBom = SpdxBomConverter.convert(
+                /* language=JSON */ """
+                {
+                  "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+                  "@graph": [
+                    {
+                      "type": "software_Sbom",
+                      "spdxId": "https://example.com/sbom",
+                      "software_sbomType": ["build"],
+                      "rootElement": ["https://example.com/rootfs/acme-image"]
+                    },
+                    {"type": "software_Package", "spdxId": "https://example.com/rootfs/acme-image", "name": "acme-image"},
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/package/busybox-syslog",
+                      "name": "busybox-syslog",
+                      "software_packageVersion": "1.36.1",
+                      "software_packageUrl": "pkg:generic/busybox-syslog@1.36.1"
+                    },
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/recipe/busybox",
+                      "name": "busybox",
+                      "software_packageVersion": "1.36.1",
+                      "software_packageUrl": "pkg:generic/busybox@1.36.1"
+                    },
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/package/openssl",
+                      "name": "openssl",
+                      "software_packageVersion": "3.0.0",
+                      "software_packageUrl": "pkg:generic/openssl@3.0.0"
+                    },
+                    {
+                      "type": "software_Package",
+                      "spdxId": "https://example.com/package/openssl-copy",
+                      "name": "openssl",
+                      "software_packageVersion": "3.0.0",
+                      "software_packageUrl": "pkg:generic/openssl@3.0.0"
+                    },
+                    {
+                      "type": "Relationship",
+                      "spdxId": "https://example.com/relationship/rootfs-contains",
+                      "relationshipType": "contains",
+                      "from": "https://example.com/rootfs/acme-image",
+                      "to": ["https://example.com/rootfs-file/sbin/syslogd", "https://example.com/rootfs-file/lib/libssl.so"]
+                    },
+                    {
+                      "type": "Relationship",
+                      "spdxId": "https://example.com/relationship/syslog-contains",
+                      "relationshipType": "contains",
+                      "from": "https://example.com/package/busybox-syslog",
+                      "to": ["https://example.com/rootfs-file/sbin/syslogd"]
+                    },
+                    {
+                      "type": "Relationship",
+                      "spdxId": "https://example.com/relationship/openssl-contains",
+                      "relationshipType": "contains",
+                      "from": "https://example.com/package/openssl",
+                      "to": ["https://example.com/rootfs-file/lib/libssl.so"]
+                    },
+                    {
+                      "type": "LifecycleScopedRelationship",
+                      "spdxId": "https://example.com/relationship/generates",
+                      "relationshipType": "generates",
+                      "scope": "build",
+                      "from": "https://example.com/recipe/busybox",
+                      "to": ["https://example.com/package/busybox-syslog"]
+                    },
+                    {
+                      "type": "security_Vulnerability",
+                      "spdxId": "https://example.com/vulnerability/1",
+                      "externalIdentifier": [
+                        {"type": "ExternalIdentifier", "externalIdentifierType": "cve", "identifier": "CVE-2099-0001"}
+                      ]
+                    },
+                    {
+                      "type": "security_Vulnerability",
+                      "spdxId": "https://example.com/vulnerability/2",
+                      "externalIdentifier": [
+                        {"type": "ExternalIdentifier", "externalIdentifierType": "cve", "identifier": "CVE-2099-0002"}
+                      ]
+                    },
+                    {
+                      "type": "security_VexFixedVulnAssessmentRelationship",
+                      "spdxId": "https://example.com/vex/fixed-recipe",
+                      "relationshipType": "fixedIn",
+                      "from": "https://example.com/vulnerability/1",
+                      "to": ["https://example.com/recipe/busybox"]
+                    },
+                    {
+                      "type": "security_VexFixedVulnAssessmentRelationship",
+                      "spdxId": "https://example.com/vex/fixed-copy",
+                      "relationshipType": "fixedIn",
+                      "from": "https://example.com/vulnerability/2",
+                      "to": ["https://example.com/package/openssl-copy"]
+                    }
+                  ]
+                }
+                """.getBytes(StandardCharsets.UTF_8), BomFormat.SPDX_3_JSON_LD);
+
+        final Bom bom = convertedBom.bom();
+        assertThat(bom.getComponents())
+                .extracting(Component::getBomRef, Component::getScope)
+                .containsExactlyInAnyOrder(
+                        tuple("https://example.com/package/busybox-syslog", Component.Scope.REQUIRED),
+                        tuple("https://example.com/package/openssl", Component.Scope.REQUIRED),
+                        tuple("https://example.com/recipe/busybox", Component.Scope.EXCLUDED));
+        // The recipe is kept as excluded, and its statement also applies to the package built from it.
+        // The copy of openssl is dropped as a duplicate, and its statement applies to the openssl kept in its place.
+        assertThat(bom.getVulnerabilities())
+                .extracting(Vulnerability::getId, SpdxBomConverterTest::affectedRefs)
+                .containsExactly(
+                        tuple(
+                                "CVE-2099-0001",
+                                List.of(
+                                        "https://example.com/recipe/busybox",
+                                        "https://example.com/package/busybox-syslog")),
+                        tuple("CVE-2099-0002", List.of("https://example.com/package/openssl")));
+    }
+
+    @Test
     void shouldConvertVexRelationshipsOfSpdx3Document() throws Exception {
         final ConvertedBom convertedBom = SpdxBomConverter.convert(
                 /* language=JSON */ """
@@ -880,14 +1197,14 @@ class SpdxBomConverterTest {
                                 Vulnerability.Analysis.State.NOT_AFFECTED,
                                 Vulnerability.Analysis.Justification.CODE_NOT_PRESENT,
                                 "not-applicable-platform\nUbuntu specific code",
-                                List.of("https://example.com/recipe/busybox")),
+                                List.of("https://example.com/recipe/busybox", "https://example.com/package/busybox")),
                         tuple(
                                 "CVE-2099-0002",
                                 "NVD",
                                 Vulnerability.Analysis.State.RESOLVED,
                                 null,
                                 "fix-file-included",
-                                List.of("https://example.com/recipe/busybox")),
+                                List.of("https://example.com/recipe/busybox", "https://example.com/package/busybox")),
                         // Withdrawn, affects, and under investigation statements of CVE-2099-0003 are not imported.
                         tuple(
                                 "ACME-2099-0004",

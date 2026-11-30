@@ -72,6 +72,8 @@ final class BomAssembler {
     private final Map<String, Set<String>> dependenciesByRef = new HashMap<>();
     private final Map<String, Set<String>> generatedRefsBySourceRef = new HashMap<>();
     private final List<VulnerabilityAssessment> assessments = new ArrayList<>();
+    /// Refs of components dropped as duplicates, mapped to the ref of the component kept with the same identity.
+    private final Map<String, String> keptRefsByDroppedRef = new HashMap<>();
     private final Set<String> rootRefs = new LinkedHashSet<>();
     private final Set<String> toolNames = new LinkedHashSet<>();
     private final String documentRef;
@@ -79,6 +81,7 @@ final class BomAssembler {
     private @Nullable String serialNumber;
     private @Nullable Date timestamp;
     private boolean pruneUnreachable;
+    private boolean keepUnreachableAsExcluded;
 
     /// @param documentRef BOM ref of the synthetic root component,
     ///                    used when the documents do not describe exactly one package.
@@ -147,6 +150,14 @@ final class BomAssembler {
         this.pruneUnreachable = pruneUnreachable;
     }
 
+    /// Keep components that are not reachable from the root, with the `excluded` scope, instead of dropping them.
+    ///
+    /// Only has an effect when pruning. Reachable components get the `required` scope. Unreachable components
+    /// with the identity of a reachable one are still dropped, e.g. the recipe a binary package was built from.
+    void setKeepUnreachableAsExcluded(boolean keepUnreachableAsExcluded) {
+        this.keepUnreachableAsExcluded = keepUnreachableAsExcluded;
+    }
+
     Bom build() {
         rootRefs.retainAll(componentsByRef.keySet());
 
@@ -164,20 +175,46 @@ final class BomAssembler {
             }
         }
 
+        if (pruneUnreachable && keepUnreachableAsExcluded) {
+            connectRootsThroughSharedElements();
+        }
+
         final String rootRef = rootComponent.getBomRef();
-        final Set<String> includedRefs = pruneUnreachable && !rootRefs.isEmpty()
-                ? reachableFrom(rootRef)
-                : new HashSet<>(componentsByRef.keySet());
+        boolean pruned = pruneUnreachable && !rootRefs.isEmpty();
+        Set<String> includedRefs = pruned ? reachableFrom(rootRef) : new HashSet<>(componentsByRef.keySet());
+        if (pruned && includedRefs.stream().noneMatch(ref -> !ref.equals(rootRef))) {
+            LOGGER.warn("""
+                    No component is reachable from the root of the document; \
+                    Keeping all components, the dependency graph may be incomplete\
+                    """);
+            includedRefs = new HashSet<>(componentsByRef.keySet());
+            pruned = false;
+        }
         includedRefs.add(rootRef);
+
+        final boolean markScopes = pruned && keepUnreachableAsExcluded;
+        final Set<String> excludedRefs = markScopes ? selectExcludedRefs(includedRefs) : Set.of();
 
         final var components = new ArrayList<Component>();
         for (final Map.Entry<String, Component> entry : componentsByRef.entrySet()) {
-            if (entry.getKey().equals(rootRef) || !includedRefs.contains(entry.getKey())) {
+            if (entry.getKey().equals(rootRef)) {
                 continue;
             }
 
-            components.add(entry.getValue());
+            final Component component = entry.getValue();
+            if (includedRefs.contains(entry.getKey())) {
+                if (markScopes) {
+                    component.setScope(Component.Scope.REQUIRED);
+                }
+                components.add(component);
+            } else if (excludedRefs.contains(entry.getKey())) {
+                component.setScope(Component.Scope.EXCLUDED);
+                components.add(component);
+            }
         }
+
+        final Set<String> bomRefs = new HashSet<>(includedRefs);
+        bomRefs.addAll(excludedRefs);
 
         final var bom = new Bom();
         // SPDX document namespaces are arbitrary URIs, while serial numbers are recorded with at most 255 characters.
@@ -185,9 +222,9 @@ final class BomAssembler {
                 serialNumber != null && serialNumber.length() <= MAX_SERIAL_NUMBER_LENGTH ? serialNumber : null);
         bom.setMetadata(createMetadata(rootComponent));
         bom.setComponents(components);
-        bom.setDependencies(createDependencies(rootRef, components, includedRefs));
+        bom.setDependencies(createDependencies(rootRef, components, bomRefs));
 
-        final List<Vulnerability> vulnerabilities = createVulnerabilities(includedRefs);
+        final List<Vulnerability> vulnerabilities = createVulnerabilities(bomRefs);
         if (!vulnerabilities.isEmpty()) {
             bom.setVulnerabilities(vulnerabilities);
         }
@@ -256,19 +293,92 @@ final class BomAssembler {
         return vulnerabilities;
     }
 
-    private Set<String> affectedRefs(String targetRef, Set<String> includedRefs) {
-        if (includedRefs.contains(targetRef)) {
-            return Set.of(targetRef);
-        }
-
+    private Set<String> affectedRefs(String targetRef, Set<String> bomRefs) {
         final var affectedRefs = new LinkedHashSet<String>();
+        addIfInBom(affectedRefs, targetRef, bomRefs);
         for (final String generatedRef : generatedRefsBySourceRef.getOrDefault(targetRef, Set.of())) {
-            if (includedRefs.contains(generatedRef)) {
-                affectedRefs.add(generatedRef);
-            }
+            addIfInBom(affectedRefs, generatedRef, bomRefs);
         }
 
         return affectedRefs;
+    }
+
+    /// Adds the ref if its component is part of the BOM, or the ref of the component kept in place of it.
+    private void addIfInBom(Set<String> refs, String ref, Set<String> bomRefs) {
+        final String bomRef = bomRefs.contains(ref) ? ref : keptRefsByDroppedRef.get(ref);
+        if (bomRef != null) {
+            refs.add(bomRef);
+        }
+    }
+
+    /// Selects the unreachable components to keep as excluded.
+    ///
+    /// Components with the identity of a reachable component, or of another selected one, are left out.
+    /// They would otherwise appear twice in Dependency-Track, once per scope.
+    private Set<String> selectExcludedRefs(Set<String> includedRefs) {
+        final var keptRefsByIdentity = new HashMap<String, String>();
+        for (final Map.Entry<String, Component> entry : componentsByRef.entrySet()) {
+            if (includedRefs.contains(entry.getKey())) {
+                keptRefsByIdentity.putIfAbsent(identityOf(entry.getValue()), entry.getKey());
+            }
+        }
+
+        final var excludedRefs = new LinkedHashSet<String>();
+        for (final Map.Entry<String, Component> entry : componentsByRef.entrySet()) {
+            if (includedRefs.contains(entry.getKey())) {
+                continue;
+            }
+
+            final String keptRef = keptRefsByIdentity.putIfAbsent(identityOf(entry.getValue()), entry.getKey());
+            if (keptRef == null) {
+                excludedRefs.add(entry.getKey());
+            } else {
+                keptRefsByDroppedRef.put(entry.getKey(), keptRef);
+            }
+        }
+
+        return excludedRefs;
+    }
+
+    /// Packages without PURL and version cannot be told apart reliably, so each of them keeps its own identity.
+    private static String identityOf(Component component) {
+        if (component.getPurl() != null) {
+            return "purl:" + component.getPurl();
+        }
+        if (component.getVersion() == null) {
+            return "ref:" + component.getBomRef();
+        }
+
+        return "coordinates:%s/%s@%s/%s"
+                .formatted(component.getGroup(), component.getName(), component.getVersion(), component.getCpe());
+    }
+
+    /// Connects root elements without components to the components that share their content.
+    ///
+    /// An image may only contain files, while the packages installed in it contain the same files,
+    /// as in the SPDX 3 documents of the Yocto Project. The root then depends on those packages.
+    /// Roots that already relate to components are left as they are.
+    private void connectRootsThroughSharedElements() {
+        for (final String rootRef : rootRefs) {
+            final Set<String> childRefs = dependenciesByRef.getOrDefault(rootRef, Set.of());
+            if (childRefs.isEmpty() || childRefs.stream().anyMatch(componentsByRef::containsKey)) {
+                continue;
+            }
+
+            final var componentRefs = new ArrayList<String>();
+            for (final String componentRef : componentsByRef.keySet()) {
+                if (rootRefs.contains(componentRef)) {
+                    continue;
+                }
+
+                if (dependenciesByRef.getOrDefault(componentRef, Set.of()).stream()
+                        .anyMatch(childRefs::contains)) {
+                    componentRefs.add(componentRef);
+                }
+            }
+
+            componentRefs.forEach(componentRef -> addDependency(rootRef, componentRef));
+        }
     }
 
     private Set<String> reachableFrom(String rootRef) {
