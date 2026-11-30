@@ -29,6 +29,8 @@ import org.cyclonedx.model.Hash;
 import org.cyclonedx.model.License;
 import org.cyclonedx.model.LicenseChoice;
 import org.cyclonedx.model.license.Expression;
+import org.cyclonedx.model.vulnerability.Vulnerability;
+import org.dependencytrack.parser.spdx.document.BomAssembler.VulnerabilityAssessment;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,6 +45,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import static org.dependencytrack.parser.spdx.document.SpdxMappings.addExternalReference;
@@ -75,7 +78,28 @@ final class Spdx3Converter {
             "SoftwareAgent",
             "simplelicensing_LicenseExpression",
             "expandedlicensing_ListedLicense",
-            "expandedlicensing_CustomLicense");
+            "expandedlicensing_CustomLicense",
+            "security_Vulnerability");
+
+    /// VEX relationships from a vulnerability to the elements it does not affect,
+    /// mapped to the analysis state they assert.
+    ///
+    /// `affects` and `underInvestigationFor` are not imported. Producers such as the Yocto Project
+    /// emit them for every unpatched vulnerability, and applying them would overwrite analyses
+    /// that users already made.
+    private static final Map<String, Vulnerability.Analysis.State> VEX_STATES_BY_RELATIONSHIP_TYPE = Map.of(
+            "doesNotAffect", Vulnerability.Analysis.State.NOT_AFFECTED,
+            "fixedIn", Vulnerability.Analysis.State.RESOLVED);
+
+    private static final Map<String, Vulnerability.Analysis.Justification> VEX_JUSTIFICATIONS = Map.of(
+            "componentNotPresent", Vulnerability.Analysis.Justification.CODE_NOT_PRESENT,
+            "vulnerableCodeNotPresent", Vulnerability.Analysis.Justification.CODE_NOT_PRESENT,
+            "vulnerableCodeNotInExecutePath", Vulnerability.Analysis.Justification.CODE_NOT_REACHABLE,
+            "vulnerableCodeCannotBeControlledByAdversary", Vulnerability.Analysis.Justification.REQUIRES_ENVIRONMENT,
+            "inlineMitigationsAlreadyExist", Vulnerability.Analysis.Justification.PROTECTED_BY_MITIGATING_CONTROL);
+
+    /// Relationships from a package to the packages generated from it, e.g. from a recipe to its binary packages.
+    private static final String GENERATES = "generates";
 
     /// Relationships where `from` depends on, or contains, each of `to`.
     private static final Set<String> DEPENDENCY_RELATIONSHIP_TYPES = Set.of(
@@ -95,6 +119,7 @@ final class Spdx3Converter {
     private final Map<String, JsonNode> elementsById = new HashMap<>();
     private final List<JsonNode> packages = new ArrayList<>();
     private final List<JsonNode> relationships = new ArrayList<>();
+    private final List<JsonNode> vexRelationships = new ArrayList<>();
     private final List<JsonNode> collections = new ArrayList<>();
 
     private Spdx3Converter() {}
@@ -153,11 +178,16 @@ final class Spdx3Converter {
             final String relationshipType = element.path("relationshipType").asText();
             if (!DEPENDENCY_RELATIONSHIP_TYPES.contains(relationshipType)
                     && !CONCLUDED_LICENSE.equals(relationshipType)
-                    && !DECLARED_LICENSE.equals(relationshipType)) {
+                    && !DECLARED_LICENSE.equals(relationshipType)
+                    && !GENERATES.equals(relationshipType)) {
                 return;
             }
 
             relationships.add(element);
+        } else if (type.startsWith("security_Vex")
+                && VEX_STATES_BY_RELATIONSHIP_TYPE.containsKey(
+                        element.path("relationshipType").asText())) {
+            vexRelationships.add(element);
         } else if (!RETAINED_TYPES.contains(type)) {
             return;
         }
@@ -201,10 +231,13 @@ final class Spdx3Converter {
                 switch (relationshipType) {
                     case CONCLUDED_LICENSE -> concludedLicenseByRef.putIfAbsent(fromRef, toNode);
                     case DECLARED_LICENSE -> declaredLicenseByRef.putIfAbsent(fromRef, toNode);
+                    case GENERATES -> assembler.addGeneratedFrom(toRef, fromRef);
                     default -> assembler.addDependency(fromRef, toRef);
                 }
             }
         }
+
+        addVulnerabilityAssessments(assembler);
 
         int packagesWithAmbiguousIdentity = 0;
         for (final JsonNode pkg : packages) {
@@ -262,6 +295,71 @@ final class Spdx3Converter {
 
         final String specVersion = creationInfo != null ? textOrNull(creationInfo, "specVersion") : null;
         return new ConvertedBom(assembler.build(), specVersion);
+    }
+
+    private void addVulnerabilityAssessments(BomAssembler assembler) {
+        for (final JsonNode vexRelationship : vexRelationships) {
+            final Vulnerability.Analysis.State state = VEX_STATES_BY_RELATIONSHIP_TYPE.get(
+                    vexRelationship.path("relationshipType").asText());
+            final String vulnId = vulnerabilityId(resolve(vexRelationship.get("from")));
+            if (state == null || vulnId == null || textOrNull(vexRelationship, "security_withdrawnTime") != null) {
+                continue;
+            }
+
+            final String justificationType = textOrNull(vexRelationship, "security_justificationType");
+            final Vulnerability.Analysis.Justification justification =
+                    justificationType != null ? VEX_JUSTIFICATIONS.get(justificationType) : null;
+            final String detail = vexDetail(vexRelationship);
+
+            // The assessed element, if any, is the part of the related software that the statement is about.
+            final String assessedElementRef = idOf(vexRelationship.get("security_assessedElement"));
+            final List<String> targetRefs = assessedElementRef != null
+                    ? List.of(assessedElementRef)
+                    : arrayOf(vexRelationship.get("to")).stream()
+                            .map(Spdx3Converter::idOf)
+                            .filter(Objects::nonNull)
+                            .toList();
+            for (final String targetRef : targetRefs) {
+                assembler.addVulnerabilityAssessment(
+                        new VulnerabilityAssessment(vulnId, targetRef, state, justification, detail));
+            }
+        }
+    }
+
+    /// The ID of a vulnerability is its CVE identifier, or else any other identifier, or else its name.
+    private static @Nullable String vulnerabilityId(@Nullable JsonNode vulnerability) {
+        if (vulnerability == null) {
+            return null;
+        }
+
+        String otherId = null;
+        for (final JsonNode externalIdentifier : arrayOf(vulnerability.get("externalIdentifier"))) {
+            final String identifier = assertedOrNull(textOrNull(externalIdentifier, "identifier"));
+            if (identifier == null) {
+                continue;
+            }
+            if ("cve".equals(textOrNull(externalIdentifier, "externalIdentifierType"))) {
+                return identifier;
+            }
+            if (otherId == null) {
+                otherId = identifier;
+            }
+        }
+
+        return otherId != null ? otherId : assertedOrNull(textOrNull(vulnerability, "name"));
+    }
+
+    private static @Nullable String vexDetail(JsonNode vexRelationship) {
+        final var statements = new ArrayList<String>();
+        for (final String fieldName :
+                List.of("security_statusNotes", "security_impactStatement", "security_actionStatement")) {
+            final String statement = assertedOrNull(textOrNull(vexRelationship, fieldName));
+            if (statement != null) {
+                statements.add(statement);
+            }
+        }
+
+        return statements.isEmpty() ? null : String.join("\n", statements);
     }
 
     /// Resolves the packages that the document is about.

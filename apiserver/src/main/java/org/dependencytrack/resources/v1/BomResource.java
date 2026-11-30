@@ -852,7 +852,7 @@ public class BomResource extends AbstractApiResource {
     // todo: make option to combine all the bom data so components are reconciled in a single pass.
     // todo: https://github.com/DependencyTrack/dependency-track/issues/130
     private Response processUpload(ProjectInfo project, byte[] uploadedBytes) {
-        final byte[] bomBytes = decompressIfNeeded(uploadedBytes);
+        final byte[] bomBytes = decompressIfNeeded(uploadedBytes, ConfigKeys.BOM_UPLOAD_MAX_SIZE_BYTES);
         final BomFormat bomFormat = BomFormatDetector.detect(bomBytes);
         validateBom(bomBytes, bomFormat, project.tagNames(), project.uuid());
 
@@ -919,21 +919,27 @@ public class BomResource extends AbstractApiResource {
         return bytes;
     }
 
-    static void validate(byte[] bomBytes, Project project) {
+    /// Prepares an uploaded VEX document for import.
+    ///
+    /// VEX documents are CycloneDX, or SPDX documents whose VEX statements are converted to CycloneDX on import.
+    ///
+    /// @return The VEX document, decompressed if it was gzip or zstd compressed.
+    static byte[] decompressAndValidateVex(byte[] uploadedBytes, Project project) {
+        final byte[] vexBytes = decompressIfNeeded(uploadedBytes, ConfigKeys.VEX_UPLOAD_MAX_SIZE_BYTES);
         final List<String> tagNames = project.getTags() != null
                 ? project.getTags().stream()
                         .map(org.dependencytrack.model.Tag::getName)
                         .toList()
                 : List.of();
-        // VEX documents are always CycloneDX.
-        validateBom(bomBytes, BomFormat.CYCLONEDX_JSON, tagNames, project.getUuid());
+        validateBom(vexBytes, BomFormatDetector.detect(vexBytes), tagNames, project.getUuid());
+        return vexBytes;
     }
 
     /// Decompresses gzip or zstd compressed uploads.
     ///
     /// Clients cannot always declare the compression, e.g. for Base64 encoded uploads,
     /// or archives such as Yocto's `*.spdx.tar.zst` uploaded without a matching content type.
-    private static byte[] decompressIfNeeded(byte[] bytes) {
+    private static byte[] decompressIfNeeded(byte[] bytes, String maxSizeConfigKey) {
         final boolean isGzip = startsWith(bytes, GZIP_MAGIC);
         final boolean isZstd = startsWith(bytes, ZSTD_MAGIC);
         if (!isGzip && !isZstd) {
@@ -946,7 +952,7 @@ public class BomResource extends AbstractApiResource {
                 final var byteOrderMarkInputStream = BOMInputStream.builder()
                         .setInputStream(decompressingStream)
                         .get()) {
-            return readUpload(byteOrderMarkInputStream, ConfigKeys.BOM_UPLOAD_MAX_SIZE_BYTES);
+            return readUpload(byteOrderMarkInputStream, maxSizeConfigKey);
         } catch (IOException e) {
             throw new WebApplicationException(
                     e,
