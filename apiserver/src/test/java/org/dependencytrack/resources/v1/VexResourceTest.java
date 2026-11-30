@@ -458,7 +458,9 @@ public class VexResourceTest extends ResourceTest {
                 }
                 """.getBytes(StandardCharsets.UTF_8);
 
+        // Yocto archives start with a zstd skippable frame (magic 0x184D2A50), not with a regular frame.
         final var archive = new ByteArrayOutputStream();
+        archive.write(new byte[] {0x50, 0x2A, 0x4D, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
         try (final var zstdOutputStream = new ZstdOutputStream(archive);
                 final var tarOutputStream = new TarArchiveOutputStream(zstdOutputStream)) {
             final var entry = new TarArchiveEntry("busybox.spdx.json");

@@ -156,6 +156,7 @@ public class BomResource extends AbstractApiResource {
     private static final String DEFAULT_EXPORT_VERSION = "1.5";
     private static final byte[] GZIP_MAGIC = {(byte) 0x1F, (byte) 0x8B};
     private static final byte[] ZSTD_MAGIC = {(byte) 0x28, (byte) 0xB5, (byte) 0x2F, (byte) 0xFD};
+    private static final byte[] ZSTD_SKIPPABLE_FRAME_MAGIC_SUFFIX = {(byte) 0x2A, (byte) 0x4D, (byte) 0x18};
 
     @Inject
     private DexEngine dexEngine;
@@ -941,7 +942,7 @@ public class BomResource extends AbstractApiResource {
     /// or archives such as Yocto's `*.spdx.tar.zst` uploaded without a matching content type.
     private static byte[] decompressIfNeeded(byte[] bytes, String maxSizeConfigKey) {
         final boolean isGzip = startsWith(bytes, GZIP_MAGIC);
-        final boolean isZstd = startsWith(bytes, ZSTD_MAGIC);
+        final boolean isZstd = startsWith(bytes, ZSTD_MAGIC) || startsWithZstdSkippableFrame(bytes);
         if (!isGzip && !isZstd) {
             return bytes;
         }
@@ -963,6 +964,14 @@ public class BomResource extends AbstractApiResource {
                                             .formatted(isGzip ? "gzip" : "zstd"))
                             .toResponse());
         }
+    }
+
+    /// Zstd streams may start with a skippable frame instead of a data frame, as those of the Yocto Project do.
+    /// Skippable frames use the magic numbers `0x184D2A50` to `0x184D2A5F`, stored in little-endian order.
+    private static boolean startsWithZstdSkippableFrame(byte[] bytes) {
+        return bytes.length >= 4
+                && (bytes[0] & 0xF0) == 0x50
+                && Arrays.equals(bytes, 1, 4, ZSTD_SKIPPABLE_FRAME_MAGIC_SUFFIX, 0, 3);
     }
 
     private static boolean startsWith(byte[] bytes, byte[] prefix) {

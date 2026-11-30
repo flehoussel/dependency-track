@@ -1719,6 +1719,58 @@ class BomResourceTest extends ResourceTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void uploadZstdCompressedSpdxBomStartingWithSkippableFrameTest() throws Exception {
+        initializeWithPermissions(Permissions.BOM_UPLOAD);
+        final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
+        final byte[] spdxDocument = /* language=JSON */ """
+                {
+                  "spdxVersion": "SPDX-2.3",
+                  "dataLicense": "CC0-1.0",
+                  "SPDXID": "SPDXRef-DOCUMENT",
+                  "name": "acme-app",
+                  "documentNamespace": "https://example.com/spdx/acme-app",
+                  "creationInfo": {
+                    "created": "2024-01-02T03:04:05Z",
+                    "creators": ["Tool: acme-sbom-tool"]
+                  }
+                }
+                """.getBytes(StandardCharsets.UTF_8);
+
+        // Some zstd encoders, e.g. the one used by the Yocto Project, start with a skippable frame.
+        final var compressedDocument = new ByteArrayOutputStream();
+        compressedDocument.write(new byte[] {0x50, 0x2A, 0x4D, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+        try (final var zstdOutputStream = new ZstdOutputStream(compressedDocument)) {
+            zstdOutputStream.write(spdxDocument);
+        }
+
+        final var request = new BomSubmitRequest(
+                project.getUuid().toString(),
+                null,
+                null,
+                null,
+                false,
+                false,
+                true,
+                Base64.getEncoder().encodeToString(compressedDocument.toByteArray()));
+        final Response response = jersey.target(V1_BOM)
+                .request()
+                .header(X_API_KEY, apiKey)
+                .put(Entity.entity(request, MediaType.APPLICATION_JSON));
+        assertThat(response.getStatus()).as(() -> getPlainTextBody(response)).isEqualTo(200);
+
+        final ArgumentCaptor<CreateWorkflowRunRequest<ImportBomArg>> runRequestCaptor =
+                ArgumentCaptor.forClass(CreateWorkflowRunRequest.class);
+        verify(DEX_ENGINE_MOCK).createRun(runRequestCaptor.capture());
+        final FileMetadata bomFileMetadata =
+                runRequestCaptor.getValue().argument().getBomFileMetadata();
+        assertThat(bomFileMetadata.getMediaType()).isEqualTo("application/spdx+json");
+        try (final var storedContent = fileStorage.get(bomFileMetadata)) {
+            assertThat(storedContent.readAllBytes()).isEqualTo(spdxDocument);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void uploadGzipCompressedSpdxBomWithByteOrderMarkTest() throws Exception {
         initializeWithPermissions(Permissions.BOM_UPLOAD);
         final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
