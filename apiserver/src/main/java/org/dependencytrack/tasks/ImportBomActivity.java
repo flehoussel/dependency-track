@@ -44,6 +44,10 @@ import org.dependencytrack.model.ProjectMetadata;
 import org.dependencytrack.model.ServiceComponent;
 import org.dependencytrack.notification.JdoNotificationEmitter;
 import org.dependencytrack.notification.NotificationModelConverter;
+import org.dependencytrack.parser.spdx.document.BomFormat;
+import org.dependencytrack.parser.spdx.document.BomFormatDetector;
+import org.dependencytrack.parser.spdx.document.ConvertedBom;
+import org.dependencytrack.parser.spdx.document.SpdxBomConverter;
 import org.dependencytrack.persistence.QueryManager;
 import org.dependencytrack.persistence.jdbi.ComponentLicenseDao;
 import org.dependencytrack.persistence.jdbi.ProjectDao;
@@ -120,6 +124,7 @@ public final class ImportBomActivity implements Activity<ImportBomArg, Void> {
         private final UUID token;
         private final Project project;
         private final long startTimeNs;
+        private String bomFormat = BomFormat.CYCLONEDX_JSON.specName();
         private @Nullable String bomSpecVersion;
         private @Nullable String bomSerialNumber;
         private @Nullable Date bomTimestamp;
@@ -133,7 +138,6 @@ public final class ImportBomActivity implements Activity<ImportBomArg, Void> {
     }
 
     private static final Logger LOGGER = LoggerFactory.getLogger(ImportBomActivity.class);
-    private static final String BOM_FORMAT = "CycloneDX";
 
     private final DexEngine dexEngine;
     private final FileStorage fileStorage;
@@ -163,25 +167,36 @@ public final class ImportBomActivity implements Activity<ImportBomArg, Void> {
                 var _ = MDC.putCloseable(MDC_PROJECT_NAME, arg.getProjectName());
                 var _ = MDC.putCloseable(MDC_PROJECT_VERSION, arg.getProjectVersion());
                 var _ = MDC.putCloseable(MDC_BOM_UPLOAD_TOKEN, arg.getBomUploadToken())) {
-            final byte[] cdxBomBytes;
-            try (final InputStream cdxBomStream = fileStorage.get(arg.getBomFileMetadata())) {
-                cdxBomBytes = cdxBomStream.readAllBytes();
+            final byte[] bomBytes;
+            try (final InputStream bomStream = fileStorage.get(arg.getBomFileMetadata())) {
+                bomBytes = bomStream.readAllBytes();
             } catch (NoSuchFileException e) {
                 throw new TerminalApplicationFailureException(e);
             }
 
-            processEvent(processCtx, cdxBomBytes);
+            processEvent(processCtx, bomBytes);
         }
 
         return null;
     }
 
-    private void processEvent(final ProcessingContext ctx, final byte[] cdxBomBytes) throws InterruptedException {
+    private void processEvent(final ProcessingContext ctx, final byte[] bomBytes) throws InterruptedException {
         final ConsumedBom consumedBom;
         try {
-            final Parser parser = BomParserFactory.createParser(cdxBomBytes);
-            final Bom cdxBom = parser.parse(cdxBomBytes);
-            ctx.bomSpecVersion = cdxBom.getSpecVersion();
+            final BomFormat bomFormat = BomFormatDetector.detect(bomBytes);
+            ctx.bomFormat = bomFormat.specName();
+
+            final Bom cdxBom;
+            if (bomFormat.isSpdx()) {
+                final ConvertedBom convertedBom = SpdxBomConverter.convert(bomBytes, bomFormat);
+                cdxBom = convertedBom.bom();
+                ctx.bomSpecVersion = convertedBom.specVersion();
+            } else {
+                final Parser parser = BomParserFactory.createParser(bomBytes);
+                cdxBom = parser.parse(bomBytes);
+                ctx.bomSpecVersion = cdxBom.getSpecVersion();
+            }
+
             if (cdxBom.getSerialNumber() != null) {
                 ctx.bomSerialNumber = cdxBom.getSerialNumber().replaceFirst("urn:uuid:", "");
             }
@@ -204,7 +219,7 @@ public final class ImportBomActivity implements Activity<ImportBomArg, Void> {
 
         dispatchBomConsumedNotification(ctx);
 
-        try (var _ = MDC.putCloseable(MDC_BOM_FORMAT, BOM_FORMAT);
+        try (var _ = MDC.putCloseable(MDC_BOM_FORMAT, ctx.bomFormat);
                 var _ = MDC.putCloseable(MDC_BOM_SPEC_VERSION, ctx.bomSpecVersion);
                 var _ = MDC.putCloseable(MDC_BOM_SERIAL_NUMBER, ctx.bomSerialNumber);
                 var _ = MDC.putCloseable(MDC_BOM_VERSION, String.valueOf(ctx.bomVersion))) {
@@ -379,7 +394,7 @@ public final class ImportBomActivity implements Activity<ImportBomArg, Void> {
             dao.recordBomImport(
                     projectId,
                     projectDirectDependencies,
-                    BOM_FORMAT,
+                    ctx.bomFormat,
                     ctx.bomSpecVersion,
                     ctx.bomSerialNumber,
                     ctx.bomVersion,
@@ -772,7 +787,7 @@ public final class ImportBomActivity implements Activity<ImportBomArg, Void> {
             new JdoNotificationEmitter(qm)
                     .emit(createBomConsumedNotification(
                             NotificationModelConverter.convert(ctx.project),
-                            BOM_FORMAT,
+                            ctx.bomFormat,
                             ctx.bomSpecVersion,
                             ctx.token.toString()));
         }
@@ -783,7 +798,7 @@ public final class ImportBomActivity implements Activity<ImportBomArg, Void> {
             new JdoNotificationEmitter(qm)
                     .emit(createBomProcessedNotification(
                             NotificationModelConverter.convert(ctx.project),
-                            BOM_FORMAT,
+                            ctx.bomFormat,
                             ctx.bomSpecVersion,
                             ctx.token.toString()));
         }
@@ -794,7 +809,7 @@ public final class ImportBomActivity implements Activity<ImportBomArg, Void> {
         new JdoNotificationEmitter(qm)
                 .emit(createBomProcessingFailedNotification(
                         NotificationModelConverter.convert(ctx.project),
-                        BOM_FORMAT,
+                        ctx.bomFormat,
                         ctx.bomSpecVersion,
                         ctx.token.toString(),
                         requireNonNullElse(
