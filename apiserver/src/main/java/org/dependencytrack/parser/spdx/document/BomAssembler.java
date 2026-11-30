@@ -22,6 +22,7 @@ import org.cyclonedx.model.Bom;
 import org.cyclonedx.model.Component;
 import org.cyclonedx.model.Dependency;
 import org.cyclonedx.model.Metadata;
+import org.cyclonedx.model.Property;
 import org.cyclonedx.model.metadata.ToolInformation;
 import org.cyclonedx.model.vulnerability.Vulnerability;
 import org.jspecify.annotations.Nullable;
@@ -67,11 +68,16 @@ final class BomAssembler {
     private static final int MAX_SERIAL_NUMBER_LENGTH = 255;
     private static final Pattern CVE_ID_PATTERN = Pattern.compile("^CVE-\\d{4}-\\d+$");
     private static final String NVD_SOURCE_NAME = "NVD";
+    private static final String PACKAGE_PROPERTY_NAME = SpdxMappings.PROPERTY_GROUP + ":package";
 
     private final Map<String, Component> componentsByRef = new LinkedHashMap<>();
     private final Map<String, Set<String>> dependenciesByRef = new HashMap<>();
-    private final Map<String, Set<String>> generatedRefsBySourceRef = new HashMap<>();
+    private final Map<String, Set<String>> generatedRefsBySourceRef = new LinkedHashMap<>();
     private final List<VulnerabilityAssessment> assessments = new ArrayList<>();
+    /// Refs of components merged into another component, mapped to the ref of the component kept in their place.
+    private final Map<String, String> keptRefsByMergedRef = new HashMap<>();
+    /// Refs of components merged into a kept component, by the ref of the kept component.
+    private final Map<String, Set<String>> mergedRefsByKeptRef = new HashMap<>();
     private final Set<String> rootRefs = new LinkedHashSet<>();
     private final Set<String> toolNames = new LinkedHashSet<>();
     private final String documentRef;
@@ -158,6 +164,7 @@ final class BomAssembler {
         final String rootRef = rootComponent.getBomRef();
         final Set<String> includedRefs = new HashSet<>(componentsByRef.keySet());
         includedRefs.add(rootRef);
+        mergeComponentsWithSameIdentity(includedRefs, rootRef);
 
         final var components = new ArrayList<Component>();
         for (final Map.Entry<String, Component> entry : componentsByRef.entrySet()) {
@@ -246,18 +253,138 @@ final class BomAssembler {
     }
 
     private Set<String> affectedRefs(String targetRef, Set<String> includedRefs) {
-        if (includedRefs.contains(targetRef)) {
-            return Set.of(targetRef);
+        final String targetBomRef = bomRefOf(targetRef, includedRefs);
+        if (targetBomRef != null) {
+            return Set.of(targetBomRef);
         }
 
         final var affectedRefs = new LinkedHashSet<String>();
         for (final String generatedRef : generatedRefsBySourceRef.getOrDefault(targetRef, Set.of())) {
-            if (includedRefs.contains(generatedRef)) {
-                affectedRefs.add(generatedRef);
+            final String generatedBomRef = bomRefOf(generatedRef, includedRefs);
+            if (generatedBomRef != null) {
+                affectedRefs.add(generatedBomRef);
             }
         }
 
         return affectedRefs;
+    }
+
+    /// Returns the ref if its component is part of the BOM, or the ref of the component it was merged into.
+    private @Nullable String bomRefOf(String ref, Set<String> includedRefs) {
+        final String bomRef = includedRefs.contains(ref) ? ref : keptRefsByMergedRef.get(ref);
+        return bomRef != null && includedRefs.contains(bomRef) ? bomRef : null;
+    }
+
+    /// Merges components of the BOM that share an identity into one component.
+    ///
+    /// The Yocto Project builds several binary packages from one recipe, e.g. `busybox` and `busybox-syslog`.
+    /// They carry the CPE of the recipe, and recent releases also its PURL. As separate components,
+    /// each of them would get the same vulnerabilities. They are merged into the package named like the recipe,
+    /// or like the product of the CPE. Otherwise, the first one is kept and renamed after the recipe.
+    /// The names of all merged packages are kept as properties.
+    private void mergeComponentsWithSameIdentity(Set<String> includedRefs, String rootRef) {
+        final var refsByIdentity = new LinkedHashMap<String, List<String>>();
+        for (final Map.Entry<String, Component> entry : componentsByRef.entrySet()) {
+            final String ref = entry.getKey();
+            if (!includedRefs.contains(ref) || ref.equals(rootRef)) {
+                continue;
+            }
+
+            final String identity = mergeableIdentityOf(entry.getValue());
+            if (identity != null) {
+                refsByIdentity.computeIfAbsent(identity, _ -> new ArrayList<>()).add(ref);
+            }
+        }
+
+        final Map<String, String> sourceRefsByGeneratedRef = sourceRefsByGeneratedRef();
+        for (final List<String> refs : refsByIdentity.values()) {
+            if (refs.size() > 1) {
+                merge(refs, sourceRefsByGeneratedRef, includedRefs);
+            }
+        }
+    }
+
+    private void merge(List<String> refs, Map<String, String> sourceRefsByGeneratedRef, Set<String> includedRefs) {
+        final String sourceName = commonSourceName(refs, sourceRefsByGeneratedRef);
+        final String productName = cpeProductOf(
+                requireNonNull(componentsByRef.get(refs.getFirst())).getCpe());
+        final String keptRef = refs.stream()
+                .filter(ref -> {
+                    final String name = requireNonNull(componentsByRef.get(ref)).getName();
+                    return name != null && (name.equals(sourceName) || name.equals(productName));
+                })
+                .findFirst()
+                .orElse(refs.getFirst());
+
+        final Component keptComponent = requireNonNull(componentsByRef.get(keptRef));
+        final Set<String> mergedRefs = mergedRefsByKeptRef.computeIfAbsent(keptRef, _ -> new LinkedHashSet<>());
+        final var packageNames = new LinkedHashSet<String>();
+        for (final String ref : refs) {
+            final Component component = requireNonNull(componentsByRef.get(ref));
+            if (component.getName() != null) {
+                packageNames.add(component.getName());
+            }
+            if (!ref.equals(keptRef)) {
+                includedRefs.remove(ref);
+                keptRefsByMergedRef.put(ref, keptRef);
+                mergedRefs.add(ref);
+            }
+        }
+        if (packageNames.size() > 1) {
+            packageNames.forEach(name -> keptComponent.addProperty(new Property(PACKAGE_PROPERTY_NAME, name)));
+        }
+
+        // The hashes are those of a single package file, which no longer describes the component.
+        keptComponent.setHashes(null);
+        if (sourceName != null) {
+            keptComponent.setName(sourceName);
+        }
+    }
+
+    /// Returns the name of the package all given packages were generated from, if there is one.
+    private @Nullable String commonSourceName(List<String> refs, Map<String, String> sourceRefsByGeneratedRef) {
+        String sourceRef = null;
+        for (final String ref : refs) {
+            final String refSourceRef = sourceRefsByGeneratedRef.get(ref);
+            if (refSourceRef == null || (sourceRef != null && !sourceRef.equals(refSourceRef))) {
+                return null;
+            }
+            sourceRef = refSourceRef;
+        }
+
+        final Component source = sourceRef != null ? componentsByRef.get(sourceRef) : null;
+        return source != null ? source.getName() : null;
+    }
+
+    private Map<String, String> sourceRefsByGeneratedRef() {
+        final var sourceRefsByGeneratedRef = new HashMap<String, String>();
+        generatedRefsBySourceRef.forEach((sourceRef, generatedRefs) ->
+                generatedRefs.forEach(generatedRef -> sourceRefsByGeneratedRef.putIfAbsent(generatedRef, sourceRef)));
+        return sourceRefsByGeneratedRef;
+    }
+
+    /// Only PURLs and CPEs identify a component well enough to merge it with another.
+    private static @Nullable String mergeableIdentityOf(Component component) {
+        // The version may come from the package rather than from the PURL, so it is part of the identity, too.
+        if (component.getPurl() != null) {
+            return "purl:%s@%s".formatted(component.getPurl(), component.getVersion());
+        }
+        if (component.getCpe() != null) {
+            return "cpe:%s@%s".formatted(component.getCpe(), component.getVersion());
+        }
+
+        return null;
+    }
+
+    /// Extracts the product of a CPE 2.3 (`cpe:2.3:a:vendor:product:…`) or CPE 2.2 (`cpe:/a:vendor:product:…`).
+    private static @Nullable String cpeProductOf(@Nullable String cpe) {
+        if (cpe == null) {
+            return null;
+        }
+
+        final String[] parts = cpe.split(":");
+        final int productIndex = cpe.startsWith("cpe:2.3:") ? 4 : 3;
+        return parts.length > productIndex ? parts[productIndex] : null;
     }
 
     private Metadata createMetadata(Component rootComponent) {
@@ -308,12 +435,18 @@ final class BomAssembler {
     /// Relationships may pass through elements that are not components, like files
     /// (package contains file, file links to library). Such elements are traversed,
     /// so that the components behind them stay connected to the graph.
+    /// Components merged into another one are replaced by it, and their dependencies are those of it.
     private Set<String> componentDependencyRefs(String ref, Set<String> includedRefs) {
         final var dependencyRefs = new LinkedHashSet<String>();
         final var visitedRefs = new HashSet<String>();
         visitedRefs.add(ref);
 
         final var queue = new ArrayDeque<String>(dependenciesByRef.getOrDefault(ref, Set.of()));
+        for (final String mergedRef : mergedRefsByKeptRef.getOrDefault(ref, Set.of())) {
+            visitedRefs.add(mergedRef);
+            queue.addAll(dependenciesByRef.getOrDefault(mergedRef, Set.of()));
+        }
+
         while (!queue.isEmpty()) {
             final String nextRef = queue.poll();
             if (!visitedRefs.add(nextRef)) {
@@ -321,8 +454,9 @@ final class BomAssembler {
             }
 
             if (componentsByRef.containsKey(nextRef) || nextRef.equals(documentRef)) {
-                if (includedRefs.contains(nextRef)) {
-                    dependencyRefs.add(nextRef);
+                final String bomRef = bomRefOf(nextRef, includedRefs);
+                if (bomRef != null && !bomRef.equals(ref)) {
+                    dependencyRefs.add(bomRef);
                 }
                 continue;
             }
