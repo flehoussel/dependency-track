@@ -79,6 +79,7 @@ final class BomAssembler {
     /// Refs of components merged into a kept component, by the ref of the kept component.
     private final Map<String, Set<String>> mergedRefsByKeptRef = new HashMap<>();
     private final Set<String> rootRefs = new LinkedHashSet<>();
+    private final Map<String, Set<String>> componentRefsByIntermediateRef = new HashMap<>();
     private final Set<String> toolNames = new LinkedHashSet<>();
     private final String documentRef;
     private @Nullable String documentName;
@@ -437,33 +438,71 @@ final class BomAssembler {
     /// so that the components behind them stay connected to the graph.
     /// Components merged into another one are replaced by it, and their dependencies are those of it.
     private Set<String> componentDependencyRefs(String ref, Set<String> includedRefs) {
-        final var dependencyRefs = new LinkedHashSet<String>();
-        final var visitedRefs = new HashSet<String>();
-        visitedRefs.add(ref);
+        final var sourceRefs = new LinkedHashSet<String>();
+        sourceRefs.add(ref);
+        sourceRefs.addAll(mergedRefsByKeptRef.getOrDefault(ref, Set.of()));
 
-        final var queue = new ArrayDeque<String>(dependenciesByRef.getOrDefault(ref, Set.of()));
-        for (final String mergedRef : mergedRefsByKeptRef.getOrDefault(ref, Set.of())) {
-            visitedRefs.add(mergedRef);
-            queue.addAll(dependenciesByRef.getOrDefault(mergedRef, Set.of()));
+        final var reachedRefs = new LinkedHashSet<String>();
+        for (final String sourceRef : sourceRefs) {
+            for (final String dependencyRef : dependenciesByRef.getOrDefault(sourceRef, Set.of())) {
+                if (isComponentOrDocument(dependencyRef)) {
+                    reachedRefs.add(dependencyRef);
+                } else {
+                    reachedRefs.addAll(componentRefsReachableThrough(dependencyRef));
+                }
+            }
         }
 
+        final var dependencyRefs = new LinkedHashSet<String>();
+        for (final String reachedRef : reachedRefs) {
+            final String bomRef = bomRefOf(reachedRef, includedRefs);
+            if (bomRef != null && !bomRef.equals(ref)) {
+                dependencyRefs.add(bomRef);
+            }
+        }
+
+        return dependencyRefs;
+    }
+
+    /// Resolves the components reachable from an element that is not a component, like a file.
+    ///
+    /// Many components can lead to the same elements, so the result is computed once per element.
+    /// Elements already resolved are not walked again.
+    private Set<String> componentRefsReachableThrough(String intermediateRef) {
+        final Set<String> cachedRefs = componentRefsByIntermediateRef.get(intermediateRef);
+        if (cachedRefs != null) {
+            return cachedRefs;
+        }
+
+        final var componentRefs = new LinkedHashSet<String>();
+        final var visitedRefs = new HashSet<String>();
+        visitedRefs.add(intermediateRef);
+        final var queue = new ArrayDeque<String>(dependenciesByRef.getOrDefault(intermediateRef, Set.of()));
         while (!queue.isEmpty()) {
             final String nextRef = queue.poll();
             if (!visitedRefs.add(nextRef)) {
                 continue;
             }
 
-            if (componentsByRef.containsKey(nextRef) || nextRef.equals(documentRef)) {
-                final String bomRef = bomRefOf(nextRef, includedRefs);
-                if (bomRef != null && !bomRef.equals(ref)) {
-                    dependencyRefs.add(bomRef);
-                }
+            if (isComponentOrDocument(nextRef)) {
+                componentRefs.add(nextRef);
+                continue;
+            }
+
+            final Set<String> resolvedRefs = componentRefsByIntermediateRef.get(nextRef);
+            if (resolvedRefs != null) {
+                componentRefs.addAll(resolvedRefs);
                 continue;
             }
 
             queue.addAll(dependenciesByRef.getOrDefault(nextRef, Set.of()));
         }
 
-        return dependencyRefs;
+        componentRefsByIntermediateRef.put(intermediateRef, componentRefs);
+        return componentRefs;
+    }
+
+    private boolean isComponentOrDocument(String ref) {
+        return componentsByRef.containsKey(ref) || ref.equals(documentRef);
     }
 }

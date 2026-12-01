@@ -38,8 +38,10 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -121,6 +123,7 @@ final class Spdx3Converter {
     private final List<JsonNode> relationships = new ArrayList<>();
     private final List<JsonNode> vexRelationships = new ArrayList<>();
     private final List<JsonNode> collections = new ArrayList<>();
+    private final Map<String, JsonNode> collectionsById = new HashMap<>();
 
     private Spdx3Converter() {}
 
@@ -174,6 +177,10 @@ final class Spdx3Converter {
             packages.add(element);
         } else if (COLLECTION_TYPES.contains(type)) {
             collections.add(element);
+            final String collectionId = idOf(element);
+            if (collectionId != null) {
+                collectionsById.putIfAbsent(collectionId, element);
+            }
         } else if (RELATIONSHIP_TYPES.contains(type)) {
             final String relationshipType = element.path("relationshipType").asText();
             if (!DEPENDENCY_RELATIONSHIP_TYPES.contains(relationshipType)
@@ -381,35 +388,42 @@ final class Spdx3Converter {
         return rootRefs;
     }
 
+    /// Collects the root elements of a collection, following root elements that are collections themselves.
+    ///
+    /// Nested collections are walked depth first with an explicit stack,
+    /// because uploaded documents can nest them arbitrarily deep.
     private void collectRootRefs(JsonNode collection, Set<String> rootRefs, Set<String> visitedCollectionRefs) {
         final String collectionId = idOf(collection);
         if (collectionId != null && !visitedCollectionRefs.add(collectionId)) {
             return;
         }
 
-        for (final JsonNode rootElementNode : arrayOf(collection.get("rootElement"))) {
-            final String rootRef = idOf(rootElementNode);
-            if (rootRef == null) {
-                continue;
-            }
-
-            final JsonNode rootElement = findCollection(rootRef);
-            if (rootElement != null) {
-                collectRootRefs(rootElement, rootRefs, visitedCollectionRefs);
-            } else {
-                rootRefs.add(rootRef);
+        final var pendingRefs = new ArrayDeque<String>();
+        pushRootElementRefs(collection, pendingRefs);
+        while (!pendingRefs.isEmpty()) {
+            final String ref = pendingRefs.pop();
+            final JsonNode nestedCollection = collectionsById.get(ref);
+            if (nestedCollection == null) {
+                rootRefs.add(ref);
+            } else if (visitedCollectionRefs.add(ref)) {
+                pushRootElementRefs(nestedCollection, pendingRefs);
             }
         }
     }
 
-    private @Nullable JsonNode findCollection(String ref) {
-        for (final JsonNode collection : collections) {
-            if (ref.equals(idOf(collection))) {
-                return collection;
+    /// Pushes the root elements of a collection in reverse, so that they are popped in document order.
+    private static void pushRootElementRefs(JsonNode collection, Deque<String> pendingRefs) {
+        final var rootElementRefs = new ArrayList<String>();
+        for (final JsonNode rootElementNode : arrayOf(collection.get("rootElement"))) {
+            final String rootRef = idOf(rootElementNode);
+            if (rootRef != null) {
+                rootElementRefs.add(rootRef);
             }
         }
 
-        return null;
+        for (int i = rootElementRefs.size() - 1; i >= 0; i--) {
+            pendingRefs.push(rootElementRefs.get(i));
+        }
     }
 
     private List<String> purlsOf(JsonNode pkg) {

@@ -26,6 +26,7 @@ import org.cyclonedx.model.Hash;
 import org.cyclonedx.model.Property;
 import org.cyclonedx.model.vulnerability.Vulnerability;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -35,6 +36,7 @@ import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.StringJoiner;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
@@ -383,6 +385,56 @@ class SpdxBomConverterTest {
     }
 
     @Test
+    @Timeout(10)
+    void shouldConnectManyComponentsThroughSharedFilesInLinearTime() throws Exception {
+        // Every package contains the same file, which leads to many files.
+        // Walking those files again for each package would take packages × files steps.
+        final int packageCount = 20_000;
+        final int fileCount = 20_000;
+        final var packages = new StringJoiner(",");
+        final var files = new StringJoiner(",");
+        final var relationships = new StringJoiner(",");
+        packages.add("{\"SPDXID\": \"SPDXRef-lib\", \"name\": \"lib\"}");
+        files.add("{\"SPDXID\": \"SPDXRef-File-shared\", \"fileName\": \"./shared\"}");
+        for (int i = 0; i < packageCount; i++) {
+            packages.add("{\"SPDXID\": \"SPDXRef-pkg-%d\", \"name\": \"pkg-%d\"}".formatted(i, i));
+            relationships.add(
+                    "{\"spdxElementId\": \"SPDXRef-pkg-%d\", \"relationshipType\": \"CONTAINS\", \"relatedSpdxElement\": \"SPDXRef-File-shared\"}"
+                            .formatted(i));
+        }
+        for (int i = 0; i < fileCount; i++) {
+            files.add("{\"SPDXID\": \"SPDXRef-File-%d\", \"fileName\": \"./file-%d\"}".formatted(i, i));
+            relationships.add(
+                    "{\"spdxElementId\": \"SPDXRef-File-shared\", \"relationshipType\": \"DEPENDS_ON\", \"relatedSpdxElement\": \"SPDXRef-File-%d\"}"
+                            .formatted(i));
+            relationships.add(
+                    "{\"spdxElementId\": \"SPDXRef-File-%d\", \"relationshipType\": \"DYNAMIC_LINK\", \"relatedSpdxElement\": \"SPDXRef-lib\"}"
+                            .formatted(i));
+        }
+
+        final Bom bom = SpdxBomConverter.convert(
+                        /* language=JSON */ """
+                        {
+                          "spdxVersion": "SPDX-2.3",
+                          "SPDXID": "SPDXRef-DOCUMENT",
+                          "documentNamespace": "https://example.com/ns",
+                          "documentDescribes": ["SPDXRef-pkg-0"],
+                          "packages": [%s],
+                          "files": [%s],
+                          "relationships": [%s]
+                        }
+                        """.formatted(packages, files, relationships)
+                                .getBytes(StandardCharsets.UTF_8),
+                        BomFormat.SPDX_2_JSON)
+                .bom();
+
+        assertThat(dependencyGraph(bom))
+                .hasSize(packageCount)
+                .allSatisfy((ref, dependencyRefs) ->
+                        assertThat(dependencyRefs).containsExactly("https://example.com/ns#SPDXRef-lib"));
+    }
+
+    @Test
     void shouldSkipNonObjectGraphEntriesOfSpdx3Document() throws Exception {
         final ConvertedBom convertedBom = SpdxBomConverter.convert(
                 /* language=JSON */ """
@@ -402,6 +454,33 @@ class SpdxBomConverterTest {
         assertThat(convertedBom.bom().getComponents())
                 .extracting(Component::getName)
                 .containsExactly("lodash");
+    }
+
+    @Test
+    @Timeout(30)
+    void shouldResolveRootElementsOfDeeplyNestedSpdx3Collections() throws Exception {
+        final int nestedCollections = 50_000;
+        final var graph = new StringBuilder();
+        graph.append(/* language=JSON */ """
+                {"type": "SpdxDocument", "spdxId": "https://example.com/document",
+                 "rootElement": ["https://example.com/bundle/0"]}""");
+        for (int i = 0; i < nestedCollections; i++) {
+            final String rootElement = i + 1 < nestedCollections
+                    ? "https://example.com/bundle/" + (i + 1)
+                    : "https://example.com/package/lodash";
+            graph.append(/* language=JSON */ """
+                    ,{"type": "Bundle", "spdxId": "https://example.com/bundle/%d", "rootElement": ["%s"]}""".formatted(i, rootElement));
+        }
+        graph.append(/* language=JSON */ """
+                ,{"type": "software_Package", "spdxId": "https://example.com/package/lodash", "name": "lodash"}""");
+
+        final Bom bom = SpdxBomConverter.convert(
+                        /* language=JSON */ """
+                        {"@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld", "@graph": [%s]}""".formatted(graph).getBytes(StandardCharsets.UTF_8),
+                        BomFormat.SPDX_3_JSON_LD)
+                .bom();
+
+        assertThat(bom.getMetadata().getComponent().getName()).isEqualTo("lodash");
     }
 
     @Test
