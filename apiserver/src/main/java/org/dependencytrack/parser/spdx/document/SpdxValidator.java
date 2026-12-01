@@ -18,8 +18,11 @@
  */
 package org.dependencytrack.parser.spdx.document;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.networknt.schema.Error;
 import com.networknt.schema.Schema;
 import com.networknt.schema.SchemaRegistry;
@@ -29,8 +32,11 @@ import org.dependencytrack.parser.cyclonedx.InvalidBomException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /// Validates SPDX documents against the official SPDX JSON schemas.
@@ -43,10 +49,15 @@ public final class SpdxValidator {
     private static final String SCHEMA_SPDX_2_3 = "spdx-schema-2.3.json";
     private static final String SCHEMA_SPDX_3_0_1 = "spdx-json-schema-3.0.1.json";
     private static final String SPDX_3_0_1_CONTEXT = "https://spdx.org/rdf/3.0.1/spdx-context.jsonld";
+    private static final String SPDX_3_ANY_CLASS_REF = "#/$defs/AnyClass";
+    private static final int MAX_VALIDATION_ERRORS = 100;
 
     private final JsonMapper jsonMapper = new JsonMapper();
     private final SchemaRegistry schemaRegistry = SchemaRegistry.withDefaultDialect(SpecificationVersion.DRAFT_2020_12);
     private final Map<String, Schema> schemaCache = new ConcurrentHashMap<>();
+    private final JsonNode spdx3DocumentSchema = readSchemaNode(SCHEMA_SPDX_3_0_1);
+    private final Set<String> spdx3ClassNames = readSpdx3ClassNames(spdx3DocumentSchema);
+    private final Map<String, Schema> spdx3ElementSchemaByRef = new ConcurrentHashMap<>();
 
     SpdxValidator() {}
 
@@ -59,7 +70,7 @@ public final class SpdxValidator {
         final List<String> validationErrors =
                 switch (format) {
                     case SPDX_2_JSON -> validateSpdx2(readTree(bytes));
-                    case SPDX_3_JSON_LD -> validateSpdx3(readTree(bytes));
+                    case SPDX_3_JSON_LD -> validateSpdx3(bytes);
                     default -> throw new IllegalArgumentException("Format %s is not an SPDX format".formatted(format));
                 };
 
@@ -80,15 +91,134 @@ public final class SpdxValidator {
         };
     }
 
-    private List<String> validateSpdx3(JsonNode documentNode) {
+    // Validating the document as a whole needs GBs of memory for documents of a few MB,
+    // because the validator keeps the annotations of all elements until it is done.
+    // The elements of the @graph are therefore read and validated one at a time.
+    private List<String> validateSpdx3(byte[] bytes) {
+        try (final JsonParser parser = jsonMapper.createParser(bytes)) {
+            return validateSpdx3(parser, bytes);
+        } catch (IOException e) {
+            throw new InvalidBomException("SPDX document is not valid JSON", e);
+        }
+    }
+
+    private List<String> validateSpdx3(JsonParser parser, byte[] bytes) throws IOException {
+        if (parser.nextToken() != JsonToken.START_OBJECT) {
+            return List.of("The document must be a JSON object");
+        }
+
+        String context = "";
+        boolean hasGraph = false;
+        final var unknownFields = new ArrayList<String>();
+        final var errors = new ArrayList<String>();
+        while (parser.nextToken() == JsonToken.FIELD_NAME) {
+            final String fieldName = parser.currentName();
+            final JsonToken valueToken = parser.nextToken();
+            switch (fieldName) {
+                case "@context" -> context = valueToken.isScalarValue() ? parser.getText() : "";
+                case "@graph" -> {
+                    hasGraph = true;
+                    validateSpdx3Graph(parser, valueToken, errors);
+                }
+                default -> {
+                    unknownFields.add(fieldName);
+                    parser.skipChildren();
+                }
+            }
+            if ("@context".equals(fieldName) && !SPDX_3_0_1_CONTEXT.equals(context)) {
+                return List.of(unsupportedContextError(context));
+            }
+            if (errors.size() > MAX_VALIDATION_ERRORS) {
+                return truncated(errors);
+            }
+        }
+
+        if (!hasGraph) {
+            // Without @graph, the document is a single element.
+            return validateSpdx3Document(readTree(bytes));
+        }
+        if (!SPDX_3_0_1_CONTEXT.equals(context)) {
+            return List.of(unsupportedContextError(context));
+        }
+        for (final String fieldName : unknownFields) {
+            errors.add("property '%s' is not evaluated and the schema does not allow unevaluated properties"
+                    .formatted(fieldName));
+        }
+        return truncated(errors);
+    }
+
+    private void validateSpdx3Graph(JsonParser parser, JsonToken valueToken, List<String> errors) throws IOException {
+        if (valueToken != JsonToken.START_ARRAY) {
+            errors.add("/@graph: must be an array");
+            parser.skipChildren();
+            return;
+        }
+
+        int index = 0;
+        while (parser.nextToken() != JsonToken.END_ARRAY && errors.size() <= MAX_VALIDATION_ERRORS) {
+            final JsonNode elementNode = jsonMapper.readTree(parser);
+            final String location = "/@graph/" + index++;
+            if (!elementNode.isObject()) {
+                errors.add(location + ": must be an object");
+                continue;
+            }
+
+            for (final Error error : spdx3ElementSchema(elementNode).validate(elementNode)) {
+                errors.add("%s%s: %s".formatted(location, error.getInstanceLocation(), error.getMessage()));
+            }
+        }
+    }
+
+    // A @graph item must match AnyClass, which tries every class of the model.
+    // The schema of a class only accepts objects whose type names that class,
+    // so an element whose type names a class is validated against that class alone.
+    private Schema spdx3ElementSchema(JsonNode elementNode) {
+        final String type = elementNode.path("type").asText("");
+        final String ref = spdx3ClassNames.contains(type) ? "#/$defs/" + type : SPDX_3_ANY_CLASS_REF;
+        return spdx3ElementSchemaByRef.computeIfAbsent(ref, this::loadSpdx3ElementSchema);
+    }
+
+    // The schema of a @graph item, with its reference to AnyClass replaced by the given one.
+    private Schema loadSpdx3ElementSchema(String ref) {
+        final ObjectNode elementSchema = jsonMapper.createObjectNode();
+        elementSchema.set("$schema", spdx3DocumentSchema.get("$schema"));
+        elementSchema.setAll((ObjectNode) spdx3DocumentSchema.at("/then/properties/@graph/items"));
+        elementSchema.put("$ref", ref);
+        elementSchema.set("$defs", spdx3DocumentSchema.get("$defs"));
+        return schemaRegistry.getSchema(elementSchema);
+    }
+
+    private static Set<String> readSpdx3ClassNames(JsonNode documentSchema) {
+        final var classNames = new HashSet<String>();
+        for (final JsonNode classRef : documentSchema.at(SPDX_3_ANY_CLASS_REF.substring(1) + "/anyOf")) {
+            final String ref = classRef.path("$ref").asText();
+            classNames.add(ref.substring(ref.lastIndexOf('/') + 1));
+        }
+        return Set.copyOf(classNames);
+    }
+
+    private List<String> validateSpdx3Document(JsonNode documentNode) {
         // Only SPDX 3.0.1 publishes a JSON schema. It pins the JSON-LD context to its own version.
         final String context = documentNode.path("@context").asText();
         if (!SPDX_3_0_1_CONTEXT.equals(context)) {
-            return List.of("Unsupported @context %s; Only SPDX 3.0.1 (%s) is supported"
-                    .formatted(context, SPDX_3_0_1_CONTEXT));
+            return List.of(unsupportedContextError(context));
         }
 
-        return validateAgainst(documentNode, SCHEMA_SPDX_3_0_1);
+        return truncated(validateAgainst(documentNode, SCHEMA_SPDX_3_0_1));
+    }
+
+    private static String unsupportedContextError(String context) {
+        return "Unsupported @context %s; Only SPDX 3.0.1 (%s) is supported".formatted(context, SPDX_3_0_1_CONTEXT);
+    }
+
+    private static List<String> truncated(List<String> errors) {
+        if (errors.size() <= MAX_VALIDATION_ERRORS) {
+            return errors;
+        }
+
+        final var truncatedErrors = new ArrayList<>(errors.subList(0, MAX_VALIDATION_ERRORS));
+        truncatedErrors.add("Validation stopped after %d errors".formatted(MAX_VALIDATION_ERRORS));
+        return truncatedErrors;
     }
 
     private List<String> validateAgainst(JsonNode documentNode, String schemaName) {
@@ -106,13 +236,17 @@ public final class SpdxValidator {
     }
 
     private Schema loadSchema(String schemaName) {
+        return schemaRegistry.getSchema(readSchemaNode(schemaName));
+    }
+
+    private JsonNode readSchemaNode(String schemaName) {
         final String resourcePath = "/schema/spdx/" + schemaName;
         try (final InputStream schemaStream = SpdxValidator.class.getResourceAsStream(resourcePath)) {
             if (schemaStream == null) {
                 throw new IllegalStateException("Schema %s not found on the classpath".formatted(resourcePath));
             }
 
-            return schemaRegistry.getSchema(schemaStream);
+            return jsonMapper.readTree(schemaStream);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to load schema " + resourcePath, e);
         }
