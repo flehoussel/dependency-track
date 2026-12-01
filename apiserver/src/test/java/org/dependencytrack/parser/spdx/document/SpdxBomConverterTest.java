@@ -18,6 +18,8 @@
  */
 package org.dependencytrack.parser.spdx.document;
 
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.cyclonedx.model.Bom;
 import org.cyclonedx.model.Component;
 import org.cyclonedx.model.Dependency;
@@ -30,6 +32,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Date;
@@ -39,6 +43,7 @@ import java.util.Map;
 import java.util.StringJoiner;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.assertj.core.api.Assertions.tuple;
 
 class SpdxBomConverterTest {
@@ -641,16 +646,199 @@ class SpdxBomConverterTest {
     }
 
     @Test
-    void shouldMergeYoctoPackagesWithRecipeTheyWereGeneratedFrom() throws Exception {
-        final Bom bom = SpdxBomConverter.convert(
-                        /* language=JSON */ """
+    void shouldMergeDocumentsOfYoctoArchive() throws Exception {
+        final byte[] archive = tar(Map.of(
+                "acme-image.spdx.json", /* language=JSON */ """
+                        {
+                          "spdxVersion": "SPDX-2.2",
+                          "SPDXID": "SPDXRef-DOCUMENT",
+                          "name": "acme-image",
+                          "documentNamespace": "http://spdx.org/spdxdocs/acme-image",
+                          "externalDocumentRefs": [
+                            {
+                              "externalDocumentId": "DocumentRef-busybox",
+                              "spdxDocument": "http://spdx.org/spdxdocs/busybox"
+                            },
+                            {
+                              "externalDocumentId": "DocumentRef-runtime-busybox",
+                              "spdxDocument": "http://spdx.org/spdxdocs/runtime-busybox"
+                            }
+                          ],
+                          "packages": [
+                            {"SPDXID": "SPDXRef-Image-acme-image", "name": "acme-image", "versionInfo": "1.0"}
+                          ],
+                          "relationships": [
+                            {
+                              "spdxElementId": "SPDXRef-Image-acme-image",
+                              "relationshipType": "CONTAINS",
+                              "relatedSpdxElement": "DocumentRef-busybox:SPDXRef-Package-busybox"
+                            },
+                            {
+                              "spdxElementId": "SPDXRef-Image-acme-image",
+                              "relationshipType": "OTHER",
+                              "relatedSpdxElement": "DocumentRef-runtime-busybox:SPDXRef-DOCUMENT"
+                            }
+                          ]
+                        }
+                        """,
+                "busybox.spdx.json", /* language=JSON */ """
+                        {
+                          "spdxVersion": "SPDX-2.2",
+                          "SPDXID": "SPDXRef-DOCUMENT",
+                          "name": "busybox",
+                          "documentNamespace": "http://spdx.org/spdxdocs/busybox",
+                          "externalDocumentRefs": [
+                            {
+                              "externalDocumentId": "DocumentRef-recipe-busybox",
+                              "spdxDocument": "http://spdx.org/spdxdocs/recipe-busybox"
+                            }
+                          ],
+                          "packages": [
+                            {"SPDXID": "SPDXRef-Package-busybox", "name": "busybox", "versionInfo": "1.36.1"}
+                          ],
+                          "relationships": [
+                            {
+                              "spdxElementId": "SPDXRef-DOCUMENT",
+                              "relationshipType": "DESCRIBES",
+                              "relatedSpdxElement": "SPDXRef-Package-busybox"
+                            },
+                            {
+                              "spdxElementId": "SPDXRef-Package-busybox",
+                              "relationshipType": "GENERATED_FROM",
+                              "relatedSpdxElement": "DocumentRef-recipe-busybox:SPDXRef-Recipe-busybox"
+                            }
+                          ]
+                        }
+                        """,
+                "libc6.spdx.json", /* language=JSON */ """
+                        {
+                          "spdxVersion": "SPDX-2.2",
+                          "SPDXID": "SPDXRef-DOCUMENT",
+                          "name": "libc6",
+                          "documentNamespace": "http://spdx.org/spdxdocs/libc6",
+                          "packages": [
+                            {"SPDXID": "SPDXRef-Package-libc6", "name": "libc6", "versionInfo": "2.39"}
+                          ]
+                        }
+                        """,
+                "recipe-busybox.spdx.json", /* language=JSON */ """
+                        {
+                          "spdxVersion": "SPDX-2.2",
+                          "SPDXID": "SPDXRef-DOCUMENT",
+                          "name": "recipe-busybox",
+                          "documentNamespace": "http://spdx.org/spdxdocs/recipe-busybox",
+                          "packages": [
+                            {
+                              "SPDXID": "SPDXRef-Recipe-busybox",
+                              "name": "busybox",
+                              "versionInfo": "1.36.1",
+                              "externalRefs": [
+                                {
+                                  "referenceCategory": "SECURITY",
+                                  "referenceType": "http://spdx.org/rdf/references/cpe23Type",
+                                  "referenceLocator": "cpe:2.3:*:*:busybox:1.36.1:*:*:*:*:*:*:*"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                        """,
+                "runtime-busybox.spdx.json", /* language=JSON */ """
+                        {
+                          "spdxVersion": "SPDX-2.2",
+                          "SPDXID": "SPDXRef-DOCUMENT",
+                          "name": "runtime-busybox",
+                          "documentNamespace": "http://spdx.org/spdxdocs/runtime-busybox",
+                          "externalDocumentRefs": [
+                            {
+                              "externalDocumentId": "DocumentRef-package-busybox",
+                              "spdxDocument": "http://spdx.org/spdxdocs/busybox"
+                            },
+                            {
+                              "externalDocumentId": "DocumentRef-runtime-dependency-libc6",
+                              "spdxDocument": "http://spdx.org/spdxdocs/libc6"
+                            }
+                          ],
+                          "relationships": [
+                            {
+                              "spdxElementId": "SPDXRef-DOCUMENT",
+                              "relationshipType": "AMENDS",
+                              "relatedSpdxElement": "DocumentRef-package-busybox:SPDXRef-DOCUMENT"
+                            },
+                            {
+                              "spdxElementId": "DocumentRef-runtime-dependency-libc6:SPDXRef-Package-libc6",
+                              "relationshipType": "RUNTIME_DEPENDENCY_OF",
+                              "relatedSpdxElement": "DocumentRef-package-busybox:SPDXRef-Package-busybox"
+                            }
+                          ]
+                        }
+                        """,
+                "index.json", /* language=JSON */ """
+                        {"documents": [{"filename": "busybox.spdx.json"}]}
+                        """));
+
+        final ConvertedBom convertedBom = SpdxBomConverter.convert(archive, BomFormat.SPDX_2_JSON_ARCHIVE);
+
+        assertThat(convertedBom.specVersion()).isEqualTo("2.2");
+
+        final Bom bom = convertedBom.bom();
+        assertThat(bom.getMetadata().getComponent().getName()).isEqualTo("acme-image");
+        assertThat(bom.getComponents())
+                .extracting(Component::getName, Component::getVersion, Component::getCpe)
+                .containsExactlyInAnyOrder(
+                        tuple("busybox", "1.36.1", "cpe:2.3:*:*:busybox:1.36.1:*:*:*:*:*:*:*"),
+                        tuple("libc6", "2.39", null));
+        assertThat(dependencyGraph(bom))
+                .containsOnly(
+                        Map.entry(
+                                "http://spdx.org/spdxdocs/acme-image#SPDXRef-Image-acme-image",
+                                List.of("http://spdx.org/spdxdocs/busybox#SPDXRef-Package-busybox")),
+                        Map.entry(
+                                "http://spdx.org/spdxdocs/busybox#SPDXRef-Package-busybox",
+                                List.of("http://spdx.org/spdxdocs/libc6#SPDXRef-Package-libc6")));
+    }
+
+    @Test
+    void shouldMergePackagesOfYoctoArchiveGeneratedFromSameRecipe() throws Exception {
+        final var files = new LinkedHashMap<String, String>();
+        files.put("acme-image.spdx.json", /* language=JSON */ """
                 {
                   "spdxVersion": "SPDX-2.2",
                   "SPDXID": "SPDXRef-DOCUMENT",
                   "name": "acme-image",
-                  "documentNamespace": "https://example.com/acme-image",
+                  "documentNamespace": "http://spdx.org/spdxdocs/acme-image",
+                  "externalDocumentRefs": [
+                    {"externalDocumentId": "DocumentRef-opencv", "spdxDocument": "http://spdx.org/spdxdocs/opencv"}
+                  ],
                   "packages": [
-                    {"SPDXID": "SPDXRef-Image", "name": "acme-image", "versionInfo": "1.0"},
+                    {"SPDXID": "SPDXRef-Image-acme-image", "name": "acme-image", "versionInfo": "1.0"}
+                  ],
+                  "relationships": [
+                    {
+                      "spdxElementId": "SPDXRef-Image-acme-image",
+                      "relationshipType": "CONTAINS",
+                      "relatedSpdxElement": "DocumentRef-opencv:SPDXRef-Package-libopencv-core"
+                    },
+                    {
+                      "spdxElementId": "SPDXRef-Image-acme-image",
+                      "relationshipType": "CONTAINS",
+                      "relatedSpdxElement": "DocumentRef-opencv:SPDXRef-Package-python3-opencv"
+                    },
+                    {
+                      "spdxElementId": "SPDXRef-Image-acme-image",
+                      "relationshipType": "CONTAINS",
+                      "relatedSpdxElement": "DocumentRef-opencv:SPDXRef-Package-libc6"
+                    }
+                  ]
+                }
+                """);
+        files.put("opencv.spdx.json", /* language=JSON */ """
+                {
+                  "spdxVersion": "SPDX-2.2",
+                  "SPDXID": "SPDXRef-DOCUMENT",
+                  "name": "opencv",
+                  "documentNamespace": "http://spdx.org/spdxdocs/opencv",
+                  "packages": [
                     {
                       "SPDXID": "SPDXRef-Package-libopencv-core",
                       "name": "libopencv-core410",
@@ -674,111 +862,54 @@ class SpdxBomConverterTest {
                     }
                   ],
                   "relationships": [
-                    {"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES", "relatedSpdxElement": "SPDXRef-Image"},
-                    {"spdxElementId": "SPDXRef-Image", "relationshipType": "CONTAINS", "relatedSpdxElement": "SPDXRef-Package-libopencv-core"},
-                    {"spdxElementId": "SPDXRef-Image", "relationshipType": "CONTAINS", "relatedSpdxElement": "SPDXRef-Package-python3-opencv"},
-                    {"spdxElementId": "SPDXRef-Image", "relationshipType": "CONTAINS", "relatedSpdxElement": "SPDXRef-Package-libc6"},
-                    {"spdxElementId": "SPDXRef-Package-libopencv-core", "relationshipType": "GENERATED_FROM", "relatedSpdxElement": "SPDXRef-Recipe-opencv"},
-                    {"spdxElementId": "SPDXRef-Package-python3-opencv", "relationshipType": "GENERATED_FROM", "relatedSpdxElement": "SPDXRef-Recipe-opencv"},
-                    {"spdxElementId": "SPDXRef-Package-python3-opencv", "relationshipType": "DEPENDS_ON", "relatedSpdxElement": "SPDXRef-Package-libopencv-core"},
-                    {"spdxElementId": "SPDXRef-Package-python3-opencv", "relationshipType": "DEPENDS_ON", "relatedSpdxElement": "SPDXRef-Package-libc6"}
+                    {
+                      "spdxElementId": "SPDXRef-Package-libopencv-core",
+                      "relationshipType": "GENERATED_FROM",
+                      "relatedSpdxElement": "SPDXRef-Recipe-opencv"
+                    },
+                    {
+                      "spdxElementId": "SPDXRef-Package-python3-opencv",
+                      "relationshipType": "GENERATED_FROM",
+                      "relatedSpdxElement": "SPDXRef-Recipe-opencv"
+                    },
+                    {
+                      "spdxElementId": "SPDXRef-Package-python3-opencv",
+                      "relationshipType": "DEPENDS_ON",
+                      "relatedSpdxElement": "SPDXRef-Package-libopencv-core"
+                    },
+                    {
+                      "spdxElementId": "SPDXRef-Package-python3-opencv",
+                      "relationshipType": "DEPENDS_ON",
+                      "relatedSpdxElement": "SPDXRef-Package-libc6"
+                    }
                   ]
                 }
-                """.formatted("a".repeat(64)).getBytes(StandardCharsets.UTF_8),
-                        BomFormat.SPDX_2_JSON)
+                """.formatted("a".repeat(64)));
+
+        final Bom bom = SpdxBomConverter.convert(tar(files), BomFormat.SPDX_2_JSON_ARCHIVE)
                 .bom();
 
-        // Both packages inherit the CPE of the recipe. They are merged into the recipe,
+        // Both packages inherit the CPE of the recipe. They become one component named after the recipe,
         // so that its vulnerabilities are not reported once per package.
-        final String recipeRef = "https://example.com/acme-image#SPDXRef-Recipe-opencv";
-        final String libcRef = "https://example.com/acme-image#SPDXRef-Package-libc6";
+        final String keptRef = "http://spdx.org/spdxdocs/opencv#SPDXRef-Package-libopencv-core";
         assertThat(bom.getComponents())
                 .extracting(Component::getBomRef, Component::getName, Component::getCpe)
                 .containsExactly(
-                        tuple(libcRef, "libc6", null),
-                        tuple(recipeRef, "opencv", "cpe:2.3:*:*:opencv:4.10.0:*:*:*:*:*:*:*"));
-        assertThat(bom.getComponents().getLast().getHashes()).isNullOrEmpty();
-        assertThat(bom.getComponents().getLast().getProperties())
+                        tuple(keptRef, "opencv", "cpe:2.3:*:*:opencv:4.10.0:*:*:*:*:*:*:*"),
+                        tuple("http://spdx.org/spdxdocs/opencv#SPDXRef-Package-libc6", "libc6", null));
+        assertThat(bom.getComponents().getFirst().getHashes()).isNullOrEmpty();
+        assertThat(bom.getComponents().getFirst().getProperties())
                 .extracting(Property::getName, Property::getValue)
-                .containsExactly(
-                        tuple("spdx:package", "libopencv-core410"),
-                        tuple("spdx:package", "python3-opencv"),
-                        tuple("spdx:package", "opencv"));
+                .containsExactly(tuple("spdx:package", "libopencv-core410"), tuple("spdx:package", "python3-opencv"));
         assertThat(dependencyGraph(bom))
                 .containsOnly(
-                        Map.entry("https://example.com/acme-image#SPDXRef-Image", List.of(recipeRef, libcRef)),
-                        Map.entry(recipeRef, List.of(libcRef)));
+                        Map.entry(
+                                "http://spdx.org/spdxdocs/acme-image#SPDXRef-Image-acme-image",
+                                List.of(keptRef, "http://spdx.org/spdxdocs/opencv#SPDXRef-Package-libc6")),
+                        Map.entry(keptRef, List.of("http://spdx.org/spdxdocs/opencv#SPDXRef-Package-libc6")));
         assertThat(bom.getVulnerabilities())
                 .extracting(Vulnerability::getId, SpdxBomConverterTest::affectedRefs)
-                .containsExactly(tuple("CVE-2099-0001", List.of(recipeRef)));
-    }
-
-    @Test
-    void shouldApplyFixedCvesOfYoctoRecipe() throws Exception {
-        final Bom bom = SpdxBomConverter.convert(
-                        /* language=JSON */ """
-                {
-                  "spdxVersion": "SPDX-2.2",
-                  "SPDXID": "SPDXRef-DOCUMENT",
-                  "name": "busybox",
-                  "documentNamespace": "https://example.com/busybox",
-                  "packages": [
-                    {"SPDXID": "SPDXRef-Package-busybox", "name": "busybox", "versionInfo": "1.36.1"},
-                    {
-                      "SPDXID": "SPDXRef-Recipe-busybox",
-                      "name": "busybox",
-                      "versionInfo": "1.36.1",
-                      "sourceInfo": "CVEs fixed: CVE-2099-0001 CVE-2099-0002",
-                      "externalRefs": [
-                        {
-                          "referenceCategory": "SECURITY",
-                          "referenceType": "http://spdx.org/rdf/references/cpe23Type",
-                          "referenceLocator": "cpe:2.3:*:*:busybox:1.36.1:*:*:*:*:*:*:*"
-                        }
-                      ]
-                    }
-                  ],
-                  "relationships": [
-                    {
-                      "spdxElementId": "SPDXRef-DOCUMENT",
-                      "relationshipType": "DESCRIBES",
-                      "relatedSpdxElement": "SPDXRef-Package-busybox"
-                    },
-                    {
-                      "spdxElementId": "SPDXRef-Package-busybox",
-                      "relationshipType": "GENERATED_FROM",
-                      "relatedSpdxElement": "SPDXRef-Recipe-busybox"
-                    }
-                  ]
-                }
-                """.getBytes(StandardCharsets.UTF_8), BomFormat.SPDX_2_JSON)
-                .bom();
-
-        // The described package is the project, and the recipe it was built from a component.
-        // The statements of the recipe apply to the component.
-        assertThat(bom.getComponents())
-                .extracting(Component::getBomRef)
-                .containsExactly("https://example.com/busybox#SPDXRef-Recipe-busybox");
-        assertThat(bom.getVulnerabilities())
-                .extracting(
-                        Vulnerability::getId,
-                        vuln -> vuln.getSource().getName(),
-                        vuln -> vuln.getAnalysis().getState(),
-                        vuln -> vuln.getAnalysis().getDetail(),
-                        SpdxBomConverterTest::affectedRefs)
-                .containsExactly(
-                        tuple(
-                                "CVE-2099-0001",
-                                "NVD",
-                                Vulnerability.Analysis.State.RESOLVED,
-                                "Fixed according to the SPDX document (sourceInfo: CVEs fixed)",
-                                List.of("https://example.com/busybox#SPDXRef-Recipe-busybox")),
-                        tuple(
-                                "CVE-2099-0002",
-                                "NVD",
-                                Vulnerability.Analysis.State.RESOLVED,
-                                "Fixed according to the SPDX document (sourceInfo: CVEs fixed)",
-                                List.of("https://example.com/busybox#SPDXRef-Recipe-busybox")));
+                .containsExactly(tuple("CVE-2099-0001", List.of(keptRef)));
     }
 
     @Test
@@ -956,6 +1087,36 @@ class SpdxBomConverterTest {
     }
 
     @Test
+    void shouldSkipArchiveEntriesThatAreNotSpdxDocuments() throws Exception {
+        final var files = new LinkedHashMap<String, String>();
+        files.put("notes.json", "this is not JSON");
+        files.put("list.json", "[]");
+        files.put("busybox.spdx.json", /* language=JSON */ """
+                {
+                  "spdxVersion": "SPDX-2.2",
+                  "SPDXID": "SPDXRef-DOCUMENT",
+                  "documentNamespace": "http://spdx.org/spdxdocs/busybox",
+                  "packages": [{"SPDXID": "SPDXRef-Package-busybox", "name": "busybox"}]
+                }
+                """);
+
+        final ConvertedBom convertedBom = SpdxBomConverter.convert(tar(files), BomFormat.SPDX_2_JSON_ARCHIVE);
+
+        assertThat(convertedBom.bom().getMetadata().getComponent().getName()).isEqualTo("busybox");
+    }
+
+    @Test
+    void shouldThrowWhenArchiveContainsNoSpdxDocument() throws Exception {
+        final byte[] archive = tar(Map.of("index.json", /* language=JSON */ """
+                {"documents": []}
+                """));
+
+        assertThatExceptionOfType(IllegalArgumentException.class)
+                .isThrownBy(() -> SpdxBomConverter.convert(archive, BomFormat.SPDX_2_JSON_ARCHIVE))
+                .withMessage("Archive does not contain any SPDX 2 JSON document");
+    }
+
+    @Test
     void shouldConvertVexRelationshipsOfSpdx3Document() throws Exception {
         final ConvertedBom convertedBom = SpdxBomConverter.convert(
                 /* language=JSON */ """
@@ -1105,6 +1266,103 @@ class SpdxBomConverterTest {
     }
 
     @Test
+    void shouldApplyFixedCvesOfYoctoRecipeToPackagesGeneratedFromIt() throws Exception {
+        final byte[] archive = tar(Map.of(
+                "acme-image.spdx.json", /* language=JSON */ """
+                        {
+                          "spdxVersion": "SPDX-2.2",
+                          "SPDXID": "SPDXRef-DOCUMENT",
+                          "name": "acme-image",
+                          "documentNamespace": "http://spdx.org/spdxdocs/acme-image",
+                          "externalDocumentRefs": [
+                            {
+                              "externalDocumentId": "DocumentRef-busybox",
+                              "spdxDocument": "http://spdx.org/spdxdocs/busybox"
+                            }
+                          ],
+                          "packages": [
+                            {"SPDXID": "SPDXRef-Image-acme-image", "name": "acme-image", "versionInfo": "1.0"}
+                          ],
+                          "relationships": [
+                            {
+                              "spdxElementId": "SPDXRef-Image-acme-image",
+                              "relationshipType": "CONTAINS",
+                              "relatedSpdxElement": "DocumentRef-busybox:SPDXRef-Package-busybox"
+                            }
+                          ]
+                        }
+                        """,
+                "busybox.spdx.json", /* language=JSON */ """
+                        {
+                          "spdxVersion": "SPDX-2.2",
+                          "SPDXID": "SPDXRef-DOCUMENT",
+                          "name": "busybox",
+                          "documentNamespace": "http://spdx.org/spdxdocs/busybox",
+                          "externalDocumentRefs": [
+                            {
+                              "externalDocumentId": "DocumentRef-recipe-busybox",
+                              "spdxDocument": "http://spdx.org/spdxdocs/recipe-busybox"
+                            }
+                          ],
+                          "packages": [
+                            {"SPDXID": "SPDXRef-Package-busybox", "name": "busybox", "versionInfo": "1.36.1"}
+                          ],
+                          "relationships": [
+                            {
+                              "spdxElementId": "SPDXRef-Package-busybox",
+                              "relationshipType": "GENERATED_FROM",
+                              "relatedSpdxElement": "DocumentRef-recipe-busybox:SPDXRef-Recipe-busybox"
+                            }
+                          ]
+                        }
+                        """,
+                "recipe-busybox.spdx.json", /* language=JSON */ """
+                        {
+                          "spdxVersion": "SPDX-2.2",
+                          "SPDXID": "SPDXRef-DOCUMENT",
+                          "name": "recipe-busybox",
+                          "documentNamespace": "http://spdx.org/spdxdocs/recipe-busybox",
+                          "packages": [
+                            {
+                              "SPDXID": "SPDXRef-Recipe-busybox",
+                              "name": "busybox",
+                              "versionInfo": "1.36.1",
+                              "sourceInfo": "CVEs fixed: CVE-2099-0001 CVE-2099-0002"
+                            }
+                          ]
+                        }
+                        """));
+
+        final Bom bom =
+                SpdxBomConverter.convert(archive, BomFormat.SPDX_2_JSON_ARCHIVE).bom();
+
+        // The recipe is not part of the image, so its statements apply to the package built from it.
+        assertThat(bom.getComponents())
+                .extracting(Component::getBomRef)
+                .containsExactly("http://spdx.org/spdxdocs/busybox#SPDXRef-Package-busybox");
+        assertThat(bom.getVulnerabilities())
+                .extracting(
+                        Vulnerability::getId,
+                        vuln -> vuln.getSource().getName(),
+                        vuln -> vuln.getAnalysis().getState(),
+                        vuln -> vuln.getAnalysis().getDetail(),
+                        SpdxBomConverterTest::affectedRefs)
+                .containsExactly(
+                        tuple(
+                                "CVE-2099-0001",
+                                "NVD",
+                                Vulnerability.Analysis.State.RESOLVED,
+                                "Fixed according to the SPDX document (sourceInfo: CVEs fixed)",
+                                List.of("http://spdx.org/spdxdocs/busybox#SPDXRef-Package-busybox")),
+                        tuple(
+                                "CVE-2099-0002",
+                                "NVD",
+                                Vulnerability.Analysis.State.RESOLVED,
+                                "Fixed according to the SPDX document (sourceInfo: CVEs fixed)",
+                                List.of("http://spdx.org/spdxdocs/busybox#SPDXRef-Package-busybox")));
+    }
+
+    @Test
     void shouldApplyStatementsAboutDescribedPackageToWholeProject() throws Exception {
         final Bom bom = SpdxBomConverter.convert(
                         /* language=JSON */ """
@@ -1162,5 +1420,21 @@ class SpdxBomConverterTest {
         }
 
         return graph;
+    }
+
+    private static byte[] tar(Map<String, String> files) throws IOException {
+        final var tarBytes = new ByteArrayOutputStream();
+        try (final var tarOutputStream = new TarArchiveOutputStream(tarBytes)) {
+            for (final Map.Entry<String, String> file : files.entrySet()) {
+                final byte[] content = file.getValue().getBytes(StandardCharsets.UTF_8);
+                final var entry = new TarArchiveEntry(file.getKey());
+                entry.setSize(content.length);
+                tarOutputStream.putArchiveEntry(entry);
+                tarOutputStream.write(content);
+                tarOutputStream.closeArchiveEntry();
+            }
+        }
+
+        return tarBytes.toByteArray();
     }
 }

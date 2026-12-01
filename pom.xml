@@ -119,6 +119,7 @@
         <lib.caffeine.version>3.3.1</lib.caffeine.version>
         <lib.cel-java.version>0.15.0</lib.cel-java.version>
         <lib.commons-codec.version>1.23.0</lib.commons-codec.version>
+        <lib.commons-compress.version>1.28.0</lib.commons-compress.version>
         <lib.commons-lang3.version>3.22.0</lib.commons-lang3.version>
         <lib.commons-logging.version>1.4.0</lib.commons-logging.version>
         <lib.cpe-parser.version>3.0.1</lib.cpe-parser.version>
@@ -247,6 +248,11 @@
                 <groupId>commons-codec</groupId>
                 <artifactId>commons-codec</artifactId>
                 <version>${lib.commons-codec.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-compress</artifactId>
+                <version>${lib.commons-compress.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.apache.commons</groupId>

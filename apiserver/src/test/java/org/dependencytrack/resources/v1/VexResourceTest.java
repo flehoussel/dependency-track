@@ -24,6 +24,8 @@ import alpine.server.filters.AuthFeature;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.github.luben.zstd.ZstdOutputStream;
 import net.javacrumbs.jsonunit.core.Option;
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.dependencytrack.JerseyTestExtension;
 import org.dependencytrack.ResourceTest;
 import org.dependencytrack.auth.Permissions;
@@ -430,8 +432,7 @@ public class VexResourceTest extends ResourceTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"application/zstd", "application/octet-stream"})
-    public void uploadZstdCompressedSpdxVexStartingWithSkippableFrameViaPostTest(String partMediaType)
-            throws Exception {
+    public void uploadYoctoSpdxArchiveAsVexViaPostTest(String partMediaType) throws Exception {
         initializeWithPermissions(Permissions.VULNERABILITY_ANALYSIS_UPDATE);
         final Project project = qm.createProject("Acme Example", null, "1.0", null, null, null, null, false);
 
@@ -457,16 +458,21 @@ public class VexResourceTest extends ResourceTest {
                 }
                 """.getBytes(StandardCharsets.UTF_8);
 
-        // Some zstd encoders, like the one of the Yocto Project, start with a skippable frame (magic 0x184D2A50).
-        final var compressed = new ByteArrayOutputStream();
-        compressed.write(new byte[] {0x50, 0x2A, 0x4D, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
-        try (final var zstdOutputStream = new ZstdOutputStream(compressed)) {
-            zstdOutputStream.write(spdxDocument);
+        // Yocto archives start with a zstd skippable frame (magic 0x184D2A50), not with a regular frame.
+        final var archive = new ByteArrayOutputStream();
+        archive.write(new byte[] {0x50, 0x2A, 0x4D, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+        try (final var zstdOutputStream = new ZstdOutputStream(archive);
+                final var tarOutputStream = new TarArchiveOutputStream(zstdOutputStream)) {
+            final var entry = new TarArchiveEntry("busybox.spdx.json");
+            entry.setSize(spdxDocument.length);
+            tarOutputStream.putArchiveEntry(entry);
+            tarOutputStream.write(spdxDocument);
+            tarOutputStream.closeArchiveEntry();
         }
 
         final var multiPart = new FormDataMultiPart()
                 .field("project", project.getUuid().toString())
-                .field("vex", compressed.toByteArray(), MediaType.valueOf(partMediaType));
+                .field("vex", archive.toByteArray(), MediaType.valueOf(partMediaType));
 
         final var client = ClientBuilder.newClient(
                 new ClientConfig().register(MultiPartFeature.class).connectorProvider(new HttpUrlConnectorProvider()));

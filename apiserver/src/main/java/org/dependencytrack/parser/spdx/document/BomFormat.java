@@ -27,6 +27,10 @@ public enum BomFormat {
     SPDX_2_JSON("SPDX", "application/spdx+json"),
     SPDX_3_JSON_LD("SPDX", "application/spdx+json; version=3"),
 
+    /// A tar archive of SPDX 2 JSON documents that reference each other,
+    /// as produced by the Yocto Project's `create-spdx` class.
+    SPDX_2_JSON_ARCHIVE("SPDX", "application/x-tar"),
+
     /// Neither CycloneDX nor SPDX could be recognized.
     /// Treated as CycloneDX, so that the existing CycloneDX error reporting applies.
     UNKNOWN("CycloneDX", "application/octet-stream");
@@ -49,6 +53,6 @@ public enum BomFormat {
     }
 
     public boolean isSpdx() {
-        return this == SPDX_2_JSON || this == SPDX_3_JSON_LD;
+        return this == SPDX_2_JSON || this == SPDX_3_JSON_LD || this == SPDX_2_JSON_ARCHIVE;
     }
 }

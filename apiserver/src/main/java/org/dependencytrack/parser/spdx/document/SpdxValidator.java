@@ -29,6 +29,7 @@ import org.dependencytrack.parser.cyclonedx.InvalidBomException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -60,12 +61,43 @@ public final class SpdxValidator {
                 switch (format) {
                     case SPDX_2_JSON -> validateSpdx2(readTree(bytes));
                     case SPDX_3_JSON_LD -> validateSpdx3(readTree(bytes));
+                    case SPDX_2_JSON_ARCHIVE -> validateArchive(bytes);
                     default -> throw new IllegalArgumentException("Format %s is not an SPDX format".formatted(format));
                 };
 
         if (!validationErrors.isEmpty()) {
             throw new InvalidBomException("Schema validation failed", validationErrors);
         }
+    }
+
+    private List<String> validateArchive(byte[] bytes) {
+        final var validationErrors = new ArrayList<String>();
+        int documentCount = 0;
+
+        try (final var archiveReader = new SpdxArchiveReader(bytes)) {
+            SpdxArchiveReader.Entry entry;
+            while ((entry = archiveReader.nextJsonEntry()) != null) {
+                final JsonNode documentNode = readTree(entry.content(), entry.name());
+
+                // Archives may contain other JSON files, such as an index of the documents.
+                if (!documentNode.has("spdxVersion")) {
+                    continue;
+                }
+
+                documentCount++;
+                for (final String error : validateSpdx2(documentNode)) {
+                    validationErrors.add("%s: %s".formatted(entry.name(), error));
+                }
+            }
+        } catch (IOException e) {
+            throw new InvalidBomException("Failed to read archive", e);
+        }
+
+        if (documentCount == 0) {
+            throw new InvalidBomException("Archive does not contain any SPDX 2 JSON document");
+        }
+
+        return validationErrors;
     }
 
     private List<String> validateSpdx2(JsonNode documentNode) {
@@ -123,6 +155,14 @@ public final class SpdxValidator {
             return jsonMapper.readTree(bytes);
         } catch (IOException e) {
             throw new InvalidBomException("SPDX document is not valid JSON", e);
+        }
+    }
+
+    private JsonNode readTree(InputStream inputStream, String entryName) {
+        try {
+            return jsonMapper.readTree(inputStream);
+        } catch (IOException e) {
+            throw new InvalidBomException("Archive entry %s is not valid JSON".formatted(entryName), e);
         }
     }
 }

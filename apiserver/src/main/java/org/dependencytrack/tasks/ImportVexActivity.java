@@ -97,7 +97,7 @@ public final class ImportVexActivity implements Activity<ImportVexArg, Void> {
         return null;
     }
 
-    private void process(UUID projectUuid, byte[] vexBytes) {
+    private void process(UUID projectUuid, byte[] vexBytes) throws InterruptedException {
         try (final QueryManager qm = new QueryManager()) {
             final Project project = qm.getObjectByUuid(Project.class, projectUuid);
             if (project == null) {

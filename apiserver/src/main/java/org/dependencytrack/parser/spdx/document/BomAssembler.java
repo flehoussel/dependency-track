@@ -85,6 +85,7 @@ final class BomAssembler {
     private @Nullable String documentName;
     private @Nullable String serialNumber;
     private @Nullable Date timestamp;
+    private boolean pruneUnreachable;
 
     /// @param documentRef BOM ref of the synthetic root component,
     ///                    used when the documents do not describe exactly one package.
@@ -145,6 +146,14 @@ final class BomAssembler {
         this.timestamp = timestamp;
     }
 
+    /// Only keep components reachable from the root.
+    ///
+    /// Used for archives of many documents, which also describe sources and build tools
+    /// that do not end up in the final artifact.
+    void setPruneUnreachable(boolean pruneUnreachable) {
+        this.pruneUnreachable = pruneUnreachable;
+    }
+
     Bom build() {
         rootRefs.retainAll(componentsByRef.keySet());
 
@@ -163,7 +172,9 @@ final class BomAssembler {
         }
 
         final String rootRef = rootComponent.getBomRef();
-        final Set<String> includedRefs = new HashSet<>(componentsByRef.keySet());
+        final Set<String> includedRefs = pruneUnreachable && !rootRefs.isEmpty()
+                ? reachableFrom(rootRef)
+                : new HashSet<>(componentsByRef.keySet());
         includedRefs.add(rootRef);
         mergeComponentsWithSameIdentity(includedRefs, rootRef);
 
@@ -386,6 +397,24 @@ final class BomAssembler {
         final String[] parts = cpe.split(":");
         final int productIndex = cpe.startsWith("cpe:2.3:") ? 4 : 3;
         return parts.length > productIndex ? parts[productIndex] : null;
+    }
+
+    private Set<String> reachableFrom(String rootRef) {
+        final var reachableRefs = new HashSet<String>();
+        final var queue = new ArrayDeque<String>();
+        queue.add(rootRef);
+
+        while (!queue.isEmpty()) {
+            final String ref = queue.poll();
+            if (!reachableRefs.add(ref)) {
+                continue;
+            }
+
+            queue.addAll(dependenciesByRef.getOrDefault(ref, Set.of()));
+        }
+
+        reachableRefs.retainAll(componentsByRef.keySet());
+        return reachableRefs;
     }
 
     private Metadata createMetadata(Component rootComponent) {

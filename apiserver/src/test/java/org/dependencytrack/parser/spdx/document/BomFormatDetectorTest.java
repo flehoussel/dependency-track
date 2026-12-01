@@ -18,10 +18,14 @@
  */
 package org.dependencytrack.parser.spdx.document;
 
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.stream.Stream;
 
@@ -66,5 +70,20 @@ class BomFormatDetectorTest {
     void shouldDetectFormat(String content, BomFormat expectedFormat) {
         assertThat(BomFormatDetector.detect(content.getBytes(StandardCharsets.UTF_8)))
                 .isEqualTo(expectedFormat);
+    }
+
+    @Test
+    void shouldDetectTarArchive() throws Exception {
+        final var tarBytes = new ByteArrayOutputStream();
+        try (final var tarOutputStream = new TarArchiveOutputStream(tarBytes)) {
+            final byte[] content = "{}".getBytes(StandardCharsets.UTF_8);
+            final var entry = new TarArchiveEntry("index.json");
+            entry.setSize(content.length);
+            tarOutputStream.putArchiveEntry(entry);
+            tarOutputStream.write(content);
+            tarOutputStream.closeArchiveEntry();
+        }
+
+        assertThat(BomFormatDetector.detect(tarBytes.toByteArray())).isEqualTo(BomFormat.SPDX_2_JSON_ARCHIVE);
     }
 }

@@ -388,7 +388,8 @@ public class BomResource extends AbstractApiResource {
             summary = "Upload a supported bill of material format document",
             description = """
                     <p>
-                      Expects CycloneDX, SPDX 2.2 / 2.3 JSON, or SPDX 3.0.1 JSON-LD, and a valid project UUID.
+                      Expects CycloneDX, SPDX 2.2 / 2.3 JSON, SPDX 3.0.1 JSON-LD, or a tar archive of
+                      SPDX 2 JSON documents (as produced by the Yocto Project), and a valid project UUID.
                       SPDX documents are converted to CycloneDX before processing. If a UUID is not specified,
                       then the <code>projectName</code> and <code>projectVersion</code> must be specified.
                       Optionally, if <code>autoCreate</code> is specified and <code>true</code> and the project does not exist,
@@ -601,7 +602,8 @@ public class BomResource extends AbstractApiResource {
             summary = "Upload a supported bill of material format document",
             description = """
                     <p>
-                      Expects CycloneDX, SPDX 2.2 / 2.3 JSON, or SPDX 3.0.1 JSON-LD, and a valid project UUID.
+                      Expects CycloneDX, SPDX 2.2 / 2.3 JSON, SPDX 3.0.1 JSON-LD, or a tar archive of
+                      SPDX 2 JSON documents (as produced by the Yocto Project), and a valid project UUID.
                       SPDX documents are converted to CycloneDX before processing. If a UUID is not specified,
                       then the <code>projectName</code> and <code>projectVersion</code> must be specified.
                       Optionally, if <code>autoCreate</code> is specified and <code>true</code> and the project does not exist,
@@ -937,7 +939,7 @@ public class BomResource extends AbstractApiResource {
     /// Decompresses gzip or zstd compressed uploads.
     ///
     /// Clients cannot always declare the compression, e.g. for Base64 encoded uploads,
-    /// or compressed files uploaded without a matching content type.
+    /// or archives such as Yocto's `*.spdx.tar.zst` uploaded without a matching content type.
     private static byte[] decompressIfNeeded(byte[] bytes, String maxSizeConfigKey) {
         final boolean isGzip = startsWith(bytes, GZIP_MAGIC);
         final boolean isZstd = startsWith(bytes, ZSTD_MAGIC) || startsWithZstdSkippableFrame(bytes);

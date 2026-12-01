@@ -37,6 +37,7 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -51,7 +52,10 @@ import static org.dependencytrack.parser.spdx.document.SpdxMappings.mapSpdx2Hash
 import static org.dependencytrack.parser.spdx.document.SpdxMappings.mapSpdx2Purpose;
 import static org.dependencytrack.parser.spdx.document.SpdxMappings.parseSpdx2Actor;
 
-/// Converts an SPDX 2.2 / 2.3 JSON document into a CycloneDX BOM.
+/// Converts one or more SPDX 2.2 / 2.3 JSON documents into a single CycloneDX BOM.
+///
+/// Several documents are merged when they reference each other through `externalDocumentRefs`,
+/// as in the archives produced by the Yocto Project.
 final class Spdx2Converter {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(Spdx2Converter.class);
@@ -166,21 +170,34 @@ final class Spdx2Converter {
 
     private Spdx2Converter() {}
 
-    static ConvertedBom convert(Document document) {
-        final DocumentScope scope = createScope(document);
+    static ConvertedBom convert(List<Document> documents) {
+        if (documents.isEmpty()) {
+            throw new IllegalArgumentException("At least one SPDX document is required");
+        }
 
-        final var assembler = new BomAssembler(scope.namespace() + "#SPDXRef-DOCUMENT");
-        assembler.setDocumentName(document.name());
-        assembler.setSerialNumber(document.documentNamespace());
-        assembler.setTimestamp(parseTimestamp(document.creationInfo()));
-        addToolNames(assembler, document.creationInfo());
+        final List<DocumentScope> scopes = createScopes(documents);
+        final int rootDocumentIndex = selectRootDocumentIndex(documents, scopes);
+        final Document rootDocument = documents.get(rootDocumentIndex);
+        final DocumentScope rootScope = scopes.get(rootDocumentIndex);
 
-        final int packagesWithAmbiguousIdentity = addPackages(assembler, document, scope);
+        final var assembler = new BomAssembler(rootScope.namespace() + "#SPDXRef-DOCUMENT");
+        assembler.setDocumentName(rootDocument.name());
+        assembler.setSerialNumber(rootDocument.documentNamespace());
+        assembler.setTimestamp(parseTimestamp(rootDocument.creationInfo()));
+        assembler.setPruneUnreachable(documents.size() > 1);
+        addToolNames(assembler, rootDocument.creationInfo());
+
+        int packagesWithAmbiguousIdentity = 0;
+        for (int i = 0; i < documents.size(); i++) {
+            packagesWithAmbiguousIdentity += addPackages(assembler, documents.get(i), scopes.get(i));
+        }
 
         final var generatedFromByRef = new HashMap<String, String>();
-        addRelationships(assembler, document, scope, generatedFromByRef);
+        for (int i = 0; i < documents.size(); i++) {
+            addRelationships(assembler, documents.get(i), scopes.get(i), generatedFromByRef);
+        }
 
-        for (final String rootRef : rootRefs(document, scope)) {
+        for (final String rootRef : rootRefs(rootDocument, rootScope)) {
             assembler.addRootRef(rootRef);
         }
 
@@ -194,28 +211,71 @@ final class Spdx2Converter {
         }
 
         final String spdxVersion =
-                document.spdxVersion() != null ? document.spdxVersion().replaceFirst("^SPDX-", "") : null;
+                rootDocument.spdxVersion() != null ? rootDocument.spdxVersion().replaceFirst("^SPDX-", "") : null;
         return new ConvertedBom(assembler.build(), spdxVersion);
     }
 
-    private static DocumentScope createScope(Document document) {
-        final String namespace = document.documentNamespace() != null
-                        && !document.documentNamespace().isBlank()
-                ? document.documentNamespace().trim()
-                : "urn:spdx-document";
+    private static List<DocumentScope> createScopes(List<Document> documents) {
+        final var scopes = new ArrayList<DocumentScope>(documents.size());
+        for (int i = 0; i < documents.size(); i++) {
+            final Document document = documents.get(i);
+            final String namespace = document.documentNamespace() != null
+                            && !document.documentNamespace().isBlank()
+                    ? document.documentNamespace().trim()
+                    : "urn:spdx-document:" + i;
 
-        final var namespacesByExternalDocumentId = new HashMap<String, String>();
-        if (document.externalDocumentRefs() != null) {
-            for (final ExternalDocumentRef externalRef : document.externalDocumentRefs()) {
-                if (externalRef.externalDocumentId() != null && externalRef.spdxDocument() != null) {
-                    namespacesByExternalDocumentId.put(
-                            externalRef.externalDocumentId().trim(),
-                            externalRef.spdxDocument().trim());
+            final var namespacesByExternalDocumentId = new HashMap<String, String>();
+            if (document.externalDocumentRefs() != null) {
+                for (final ExternalDocumentRef externalRef : document.externalDocumentRefs()) {
+                    if (externalRef.externalDocumentId() != null && externalRef.spdxDocument() != null) {
+                        namespacesByExternalDocumentId.put(
+                                externalRef.externalDocumentId().trim(),
+                                externalRef.spdxDocument().trim());
+                    }
                 }
+            }
+
+            scopes.add(new DocumentScope(namespace, namespacesByExternalDocumentId));
+        }
+
+        return scopes;
+    }
+
+    /// Selects the document that describes the artifact as a whole.
+    ///
+    /// For a single document, that is the document itself. In an archive of documents,
+    /// the root document is not referenced by any other document, and defines packages of its own.
+    /// Documents that only amend others, such as Yocto's runtime documents, contain no packages.
+    private static int selectRootDocumentIndex(List<Document> documents, List<DocumentScope> scopes) {
+        if (documents.size() == 1) {
+            return 0;
+        }
+
+        final var referencedNamespaces = new HashSet<String>();
+        scopes.forEach(scope -> referencedNamespaces.addAll(
+                scope.namespacesByExternalDocumentId().values()));
+
+        final var candidateIndexes = new ArrayList<Integer>();
+        for (int i = 0; i < documents.size(); i++) {
+            final Document document = documents.get(i);
+            final DocumentScope scope = scopes.get(i);
+            if (referencedNamespaces.contains(scope.namespace())) {
+                continue;
+            }
+
+            if (document.packages() != null && !document.packages().isEmpty()) {
+                candidateIndexes.add(i);
             }
         }
 
-        return new DocumentScope(namespace, namespacesByExternalDocumentId);
+        if (candidateIndexes.size() != 1) {
+            LOGGER.warn("""
+                    Expected exactly one root document in the archive, but found {}; \
+                    The dependency graph may be incomplete\
+                    """, candidateIndexes.size());
+        }
+
+        return candidateIndexes.isEmpty() ? 0 : candidateIndexes.getFirst();
     }
 
     /// Resolves the packages the document is about.

@@ -23,6 +23,8 @@ import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /// Detects the format of an uploaded BOM without fully parsing it.
 ///
@@ -30,10 +32,16 @@ import java.io.IOException;
 public final class BomFormatDetector {
 
     private static final JsonMapper JSON_MAPPER = new JsonMapper();
+    private static final int TAR_MAGIC_OFFSET = 257;
+    private static final byte[] TAR_MAGIC = "ustar".getBytes(StandardCharsets.US_ASCII);
 
     private BomFormatDetector() {}
 
     public static BomFormat detect(byte[] bytes) {
+        if (isTar(bytes)) {
+            return BomFormat.SPDX_2_JSON_ARCHIVE;
+        }
+
         final int firstCharIndex = indexOfFirstNonWhitespace(bytes);
         if (firstCharIndex < 0) {
             return BomFormat.UNKNOWN;
@@ -44,6 +52,12 @@ public final class BomFormatDetector {
             case '<' -> BomFormat.CYCLONEDX_XML;
             default -> BomFormat.UNKNOWN;
         };
+    }
+
+    static boolean isTar(byte[] bytes) {
+        return bytes.length >= TAR_MAGIC_OFFSET + TAR_MAGIC.length
+                && Arrays.equals(
+                        bytes, TAR_MAGIC_OFFSET, TAR_MAGIC_OFFSET + TAR_MAGIC.length, TAR_MAGIC, 0, TAR_MAGIC.length);
     }
 
     private static int indexOfFirstNonWhitespace(byte[] bytes) {
