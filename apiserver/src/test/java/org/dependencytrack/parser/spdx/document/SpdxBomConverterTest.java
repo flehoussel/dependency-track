@@ -44,6 +44,8 @@ import static org.assertj.core.api.Assertions.tuple;
 
 class SpdxBomConverterTest {
 
+    private static final String BUSYBOX_CPE = "cpe:2.3:*:*:busybox:1.36.1:*:*:*:*:*:*:*";
+
     @Test
     void shouldConvertSpdx2Document() throws Exception {
         final ConvertedBom convertedBom = SpdxBomConverter.convert(
@@ -664,79 +666,6 @@ class SpdxBomConverterTest {
     }
 
     @Test
-    void shouldMergeYoctoPackagesWithRecipeTheyWereGeneratedFrom() throws Exception {
-        final Bom bom = SpdxBomConverter.convert(
-                        /* language=JSON */ """
-                {
-                  "spdxVersion": "SPDX-2.2",
-                  "SPDXID": "SPDXRef-DOCUMENT",
-                  "name": "acme-image",
-                  "documentNamespace": "https://example.com/acme-image",
-                  "packages": [
-                    {"SPDXID": "SPDXRef-Image", "name": "acme-image", "versionInfo": "1.0"},
-                    {
-                      "SPDXID": "SPDXRef-Package-libopencv-core",
-                      "name": "libopencv-core410",
-                      "versionInfo": "4.10.0",
-                      "checksums": [{"algorithm": "SHA256", "checksumValue": "%s"}]
-                    },
-                    {"SPDXID": "SPDXRef-Package-python3-opencv", "name": "python3-opencv", "versionInfo": "4.10.0"},
-                    {"SPDXID": "SPDXRef-Package-libc6", "name": "libc6", "versionInfo": "2.39"},
-                    {
-                      "SPDXID": "SPDXRef-Recipe-opencv",
-                      "name": "opencv",
-                      "versionInfo": "4.10.0",
-                      "sourceInfo": "CVEs fixed: CVE-2099-0001",
-                      "externalRefs": [
-                        {
-                          "referenceCategory": "SECURITY",
-                          "referenceType": "http://spdx.org/rdf/references/cpe23Type",
-                          "referenceLocator": "cpe:2.3:*:*:opencv:4.10.0:*:*:*:*:*:*:*"
-                        }
-                      ]
-                    }
-                  ],
-                  "relationships": [
-                    {"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES", "relatedSpdxElement": "SPDXRef-Image"},
-                    {"spdxElementId": "SPDXRef-Image", "relationshipType": "CONTAINS", "relatedSpdxElement": "SPDXRef-Package-libopencv-core"},
-                    {"spdxElementId": "SPDXRef-Image", "relationshipType": "CONTAINS", "relatedSpdxElement": "SPDXRef-Package-python3-opencv"},
-                    {"spdxElementId": "SPDXRef-Image", "relationshipType": "CONTAINS", "relatedSpdxElement": "SPDXRef-Package-libc6"},
-                    {"spdxElementId": "SPDXRef-Package-libopencv-core", "relationshipType": "GENERATED_FROM", "relatedSpdxElement": "SPDXRef-Recipe-opencv"},
-                    {"spdxElementId": "SPDXRef-Package-python3-opencv", "relationshipType": "GENERATED_FROM", "relatedSpdxElement": "SPDXRef-Recipe-opencv"},
-                    {"spdxElementId": "SPDXRef-Package-python3-opencv", "relationshipType": "DEPENDS_ON", "relatedSpdxElement": "SPDXRef-Package-libopencv-core"},
-                    {"spdxElementId": "SPDXRef-Package-python3-opencv", "relationshipType": "DEPENDS_ON", "relatedSpdxElement": "SPDXRef-Package-libc6"}
-                  ]
-                }
-                """.formatted("a".repeat(64)).getBytes(StandardCharsets.UTF_8),
-                        BomFormat.SPDX_2_JSON)
-                .bom();
-
-        // Both packages inherit the CPE of the recipe. They are merged into the recipe,
-        // so that its vulnerabilities are not reported once per package.
-        final String recipeRef = "https://example.com/acme-image#SPDXRef-Recipe-opencv";
-        final String libcRef = "https://example.com/acme-image#SPDXRef-Package-libc6";
-        assertThat(bom.getComponents())
-                .extracting(Component::getBomRef, Component::getName, Component::getCpe)
-                .containsExactly(
-                        tuple(libcRef, "libc6", null),
-                        tuple(recipeRef, "opencv", "cpe:2.3:*:*:opencv:4.10.0:*:*:*:*:*:*:*"));
-        assertThat(bom.getComponents().getLast().getHashes()).isNullOrEmpty();
-        assertThat(bom.getComponents().getLast().getProperties())
-                .extracting(Property::getName, Property::getValue)
-                .containsExactly(
-                        tuple("spdx:package", "libopencv-core410"),
-                        tuple("spdx:package", "python3-opencv"),
-                        tuple("spdx:package", "opencv"));
-        assertThat(dependencyGraph(bom))
-                .containsOnly(
-                        Map.entry("https://example.com/acme-image#SPDXRef-Image", List.of(recipeRef, libcRef)),
-                        Map.entry(recipeRef, List.of(libcRef)));
-        assertThat(bom.getVulnerabilities())
-                .extracting(Vulnerability::getId, SpdxBomConverterTest::affectedRefs)
-                .containsExactly(tuple("CVE-2099-0001", List.of(recipeRef)));
-    }
-
-    @Test
     void shouldApplyFixedCvesOfYoctoRecipe() throws Exception {
         final Bom bom = SpdxBomConverter.convert(
                         /* language=JSON */ """
@@ -766,19 +695,13 @@ class SpdxBomConverterTest {
                       "spdxElementId": "SPDXRef-DOCUMENT",
                       "relationshipType": "DESCRIBES",
                       "relatedSpdxElement": "SPDXRef-Package-busybox"
-                    },
-                    {
-                      "spdxElementId": "SPDXRef-Package-busybox",
-                      "relationshipType": "GENERATED_FROM",
-                      "relatedSpdxElement": "SPDXRef-Recipe-busybox"
                     }
                   ]
                 }
                 """.getBytes(StandardCharsets.UTF_8), BomFormat.SPDX_2_JSON)
                 .bom();
 
-        // The described package is the project, and the recipe it was built from a component.
-        // The statements of the recipe apply to the component.
+        // The described package is the project, and the recipe a component that carries the fixed CVEs.
         assertThat(bom.getComponents())
                 .extracting(Component::getBomRef)
                 .containsExactly("https://example.com/busybox#SPDXRef-Recipe-busybox");
@@ -805,148 +728,44 @@ class SpdxBomConverterTest {
     }
 
     @Test
-    void shouldMergePackagesOfSpdx3DocumentWithSameCpe() throws Exception {
-        // Mirrors the SPDX 3 documents of older Yocto releases: the packages built from one recipe
-        // carry the CPE of the recipe, without PURL, and the recipe is not described.
+    void shouldKeepPackagesThatShareAnIdentifierAsSeparateComponents() throws Exception {
+        // Merging packages, or passing identifiers along GENERATED_FROM, is left to tools that prepare the document.
         final Bom bom = SpdxBomConverter.convert(
                         /* language=JSON */ """
                 {
-                  "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
-                  "@graph": [
-                    {
-                      "type": "SpdxDocument",
-                      "spdxId": "https://example.com/document",
-                      "rootElement": ["https://example.com/image"]
-                    },
-                    {
-                      "type": "software_Package",
-                      "spdxId": "https://example.com/image",
-                      "name": "acme-image"
-                    },
+                  "spdxVersion": "SPDX-2.3",
+                  "SPDXID": "SPDXRef-DOCUMENT",
+                  "documentNamespace": "https://example.com/ns",
+                  "documentDescribes": ["SPDXRef-image"],
+                  "packages": [
+                    {"SPDXID": "SPDXRef-image", "name": "image"},
                     %s,
                     %s,
+                    {"SPDXID": "SPDXRef-busybox-udhcpc", "name": "busybox-udhcpc", "versionInfo": "1.36.1"}
+                  ],
+                  "relationships": [
                     {
-                      "type": "Relationship",
-                      "spdxId": "https://example.com/relationship/image-contains",
-                      "relationshipType": "contains",
-                      "from": "https://example.com/image",
-                      "to": ["https://example.com/package/busybox-syslog", "https://example.com/package/busybox"]
+                      "spdxElementId": "SPDXRef-busybox-udhcpc",
+                      "relationshipType": "GENERATED_FROM",
+                      "relatedSpdxElement": "SPDXRef-busybox"
                     }
                   ]
                 }
-                """.formatted(busyboxPackage("busybox-syslog"), busyboxPackage("busybox"))
-                                .getBytes(StandardCharsets.UTF_8),
-                        BomFormat.SPDX_3_JSON_LD)
-                .bom();
-
-        // The package named like the product of the CPE is kept.
-        assertThat(bom.getComponents())
-                .extracting(Component::getBomRef, Component::getName)
-                .containsExactly(tuple("https://example.com/package/busybox", "busybox"));
-        assertThat(bom.getComponents().getFirst().getProperties())
-                .extracting(Property::getValue)
-                .containsExactly("busybox-syslog", "busybox");
-        assertThat(dependencyGraph(bom))
-                .containsOnly(Map.entry("https://example.com/image", List.of("https://example.com/package/busybox")));
-    }
-
-    @Test
-    void shouldNotMergePackagesWithSameIdentifierButDifferentVersions() throws Exception {
-        final Bom bom = SpdxBomConverter.convert(
-                        /* language=JSON */ """
-                {
-                  "spdxVersion": "SPDX-2.3",
-                  "SPDXID": "SPDXRef-DOCUMENT",
-                  "name": "acme-app",
-                  "documentNamespace": "https://example.com/acme-app",
-                  "packages": [
-                    %s,
-                    %s,
-                    %s,
-                    %s
-                  ]
-                }
                 """.formatted(
                                         packageWithExternalRef(
-                                                "foo-1", "1.0", "PACKAGE-MANAGER", "purl", "pkg:npm/foo"),
+                                                "busybox", "1.36.1", "SECURITY", "cpe23Type", BUSYBOX_CPE),
                                         packageWithExternalRef(
-                                                "foo-2", "2.0", "PACKAGE-MANAGER", "purl", "pkg:npm/foo"),
-                                        packageWithExternalRef(
-                                                "bar-1",
-                                                "1.0",
-                                                "SECURITY",
-                                                "cpe23Type",
-                                                "cpe:2.3:a:acme:bar:*:*:*:*:*:*:*:*"),
-                                        packageWithExternalRef(
-                                                "bar-2",
-                                                "2.0",
-                                                "SECURITY",
-                                                "cpe23Type",
-                                                "cpe:2.3:a:acme:bar:*:*:*:*:*:*:*:*"))
+                                                "busybox-syslog", "1.36.1", "SECURITY", "cpe23Type", BUSYBOX_CPE))
                                 .getBytes(StandardCharsets.UTF_8),
                         BomFormat.SPDX_2_JSON)
                 .bom();
 
         assertThat(bom.getComponents())
-                .extracting(Component::getBomRef)
-                .containsExactlyInAnyOrder(
-                        "https://example.com/acme-app#SPDXRef-foo-1",
-                        "https://example.com/acme-app#SPDXRef-foo-2",
-                        "https://example.com/acme-app#SPDXRef-bar-1",
-                        "https://example.com/acme-app#SPDXRef-bar-2");
-    }
-
-    @Test
-    void shouldMergePackagesWithSameIdentityOfDocumentWithoutDescribesRelationship() throws Exception {
-        // Without DESCRIBES, every package is a root of the document.
-        // Like Yocto, the binary packages of the opencv recipe carry the CPE of the recipe.
-        final Bom bom = SpdxBomConverter.convert(
-                        /* language=JSON */ """
-                {
-                  "spdxVersion": "SPDX-2.3",
-                  "SPDXID": "SPDXRef-DOCUMENT",
-                  "name": "acme-image",
-                  "documentNamespace": "https://example.com/acme-image",
-                  "packages": [
-                    %s,
-                    %s,
-                    %s
-                  ]
-                }
-                """.formatted(
-                                        packageWithExternalRef(
-                                                "libopencv-core410",
-                                                "4.10.0",
-                                                "SECURITY",
-                                                "cpe23Type",
-                                                "cpe:2.3:*:*:opencv:4.10.0:*:*:*:*:*:*:*"),
-                                        packageWithExternalRef(
-                                                "libopencv-imgproc410",
-                                                "4.10.0",
-                                                "SECURITY",
-                                                "cpe23Type",
-                                                "cpe:2.3:*:*:opencv:4.10.0:*:*:*:*:*:*:*"),
-                                        packageWithExternalRef(
-                                                "zlib",
-                                                "1.3.1",
-                                                "SECURITY",
-                                                "cpe23Type",
-                                                "cpe:2.3:*:*:zlib:1.3.1:*:*:*:*:*:*:*"))
-                                .getBytes(StandardCharsets.UTF_8),
-                        BomFormat.SPDX_2_JSON)
-                .bom();
-
-        assertThat(bom.getComponents())
-                .extracting(Component::getBomRef)
-                .containsExactlyInAnyOrder(
-                        "https://example.com/acme-image#SPDXRef-libopencv-core410",
-                        "https://example.com/acme-image#SPDXRef-zlib");
-        assertThat(dependencyGraph(bom))
-                .containsExactly(Map.entry(
-                        "https://example.com/acme-image#SPDXRef-DOCUMENT",
-                        List.of(
-                                "https://example.com/acme-image#SPDXRef-libopencv-core410",
-                                "https://example.com/acme-image#SPDXRef-zlib")));
+                .extracting(Component::getName, Component::getCpe)
+                .containsExactly(
+                        tuple("busybox", BUSYBOX_CPE),
+                        tuple("busybox-syslog", BUSYBOX_CPE),
+                        tuple("busybox-udhcpc", null));
     }
 
     private static String packageWithExternalRef(
@@ -958,24 +777,6 @@ class SpdxBomConverterTest {
                   "versionInfo": "%s",
                   "externalRefs": [{"referenceCategory": "%s", "referenceType": "%s", "referenceLocator": "%s"}]
                 }""".formatted(id, id, version, category, type, locator);
-    }
-
-    private static String busyboxPackage(String name) {
-        return /* language=JSON */ """
-                {
-                  "type": "software_Package",
-                  "spdxId": "https://example.com/package/%s",
-                  "name": "%s",
-                  "software_packageVersion": "1.36.1",
-                  "software_primaryPurpose": "install",
-                  "externalIdentifier": [
-                    {
-                      "type": "ExternalIdentifier",
-                      "externalIdentifierType": "cpe23",
-                      "identifier": "cpe:2.3:*:*:busybox:1.36.1:*:*:*:*:*:*:*"
-                    }
-                  ]
-                }""".formatted(name, name);
     }
 
     @Test
@@ -998,14 +799,6 @@ class SpdxBomConverterTest {
                       "name": "busybox",
                       "software_packageVersion": "1.36.1",
                       "software_primaryPurpose": "install"
-                    },
-                    {
-                      "type": "LifecycleScopedRelationship",
-                      "spdxId": "https://example.com/relationship/generates",
-                      "relationshipType": "generates",
-                      "scope": "build",
-                      "from": "https://example.com/recipe/busybox",
-                      "to": ["https://example.com/package/busybox"]
                     },
                     {
                       "type": "security_Vulnerability",

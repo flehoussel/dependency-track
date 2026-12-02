@@ -100,9 +100,6 @@ final class Spdx3Converter {
             "vulnerableCodeCannotBeControlledByAdversary", Vulnerability.Analysis.Justification.REQUIRES_ENVIRONMENT,
             "inlineMitigationsAlreadyExist", Vulnerability.Analysis.Justification.PROTECTED_BY_MITIGATING_CONTROL);
 
-    /// Relationships from a package to the packages generated from it, e.g. from a recipe to its binary packages.
-    private static final String GENERATES = "generates";
-
     /// Relationships where `from` depends on, or contains, each of `to`.
     private static final Set<String> DEPENDENCY_RELATIONSHIP_TYPES = Set.of(
             "dependsOn",
@@ -185,8 +182,7 @@ final class Spdx3Converter {
             final String relationshipType = element.path("relationshipType").asText();
             if (!DEPENDENCY_RELATIONSHIP_TYPES.contains(relationshipType)
                     && !CONCLUDED_LICENSE.equals(relationshipType)
-                    && !DECLARED_LICENSE.equals(relationshipType)
-                    && !GENERATES.equals(relationshipType)) {
+                    && !DECLARED_LICENSE.equals(relationshipType)) {
                 return;
             }
 
@@ -238,7 +234,6 @@ final class Spdx3Converter {
                 switch (relationshipType) {
                     case CONCLUDED_LICENSE -> concludedLicenseByRef.putIfAbsent(fromRef, toNode);
                     case DECLARED_LICENSE -> declaredLicenseByRef.putIfAbsent(fromRef, toNode);
-                    case GENERATES -> assembler.addGeneratedFrom(toRef, fromRef);
                     default -> assembler.addDependency(fromRef, toRef);
                 }
             }

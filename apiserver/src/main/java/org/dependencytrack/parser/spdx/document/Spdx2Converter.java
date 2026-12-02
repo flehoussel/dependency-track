@@ -177,15 +177,11 @@ final class Spdx2Converter {
 
         final int packagesWithAmbiguousIdentity = addPackages(assembler, document, scope);
 
-        final var generatedFromByRef = new HashMap<String, String>();
-        addRelationships(assembler, document, scope, generatedFromByRef);
+        addRelationships(assembler, document, scope);
 
         for (final String rootRef : rootRefs(document, scope)) {
             assembler.addRootRef(rootRef);
         }
-
-        inheritIdentifiersFromSources(assembler, generatedFromByRef);
-        generatedFromByRef.forEach(assembler::addGeneratedFrom);
 
         if (packagesWithAmbiguousIdentity > 0) {
             LOGGER.info(
@@ -404,8 +400,7 @@ final class Spdx2Converter {
         return licenseChoice;
     }
 
-    private static void addRelationships(
-            BomAssembler assembler, Document document, DocumentScope scope, Map<String, String> generatedFromByRef) {
+    private static void addRelationships(BomAssembler assembler, Document document, DocumentScope scope) {
         if (document.relationships() == null) {
             return;
         }
@@ -422,31 +417,6 @@ final class Spdx2Converter {
                 assembler.addDependency(fromRef, toRef);
             } else if (REVERSE_DEPENDENCY_TYPES.contains(type)) {
                 assembler.addDependency(toRef, fromRef);
-            } else if ("GENERATED_FROM".equals(type) && assembler.getComponent(fromRef) != null) {
-                generatedFromByRef.putIfAbsent(fromRef, toRef);
-            } else if ("GENERATES".equals(type) && assembler.getComponent(toRef) != null) {
-                generatedFromByRef.putIfAbsent(toRef, fromRef);
-            }
-        }
-    }
-
-    /// Fills in missing PURLs and CPEs of packages from the packages they were generated from.
-    ///
-    /// The Yocto Project only assigns CPEs to recipes (sources), not to the binary packages built from them.
-    /// Without this, binary packages could not be matched against vulnerability databases.
-    private static void inheritIdentifiersFromSources(BomAssembler assembler, Map<String, String> generatedFromByRef) {
-        for (final Map.Entry<String, String> entry : generatedFromByRef.entrySet()) {
-            final Component component = assembler.getComponent(entry.getKey());
-            final Component source = assembler.getComponent(entry.getValue());
-            if (component == null || source == null) {
-                continue;
-            }
-
-            if (component.getCpe() == null && source.getCpe() != null) {
-                component.setCpe(source.getCpe());
-            }
-            if (component.getPurl() == null && source.getPurl() != null) {
-                component.setPurl(source.getPurl());
             }
         }
     }
