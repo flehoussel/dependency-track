@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -245,6 +246,28 @@ class SpdxBomConverterTest {
                         List.of(
                                 "https://example.com/spdx/acme-monorepo#SPDXRef-Package-a",
                                 "https://example.com/spdx/acme-monorepo#SPDXRef-Package-b")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"OPERATING_SYSTEM", "OPERATING-SYSTEM"})
+    void shouldConvertOperatingSystemPurposeOfSpdx2Package(String purpose) throws Exception {
+        // The SPDX 2.3 JSON schema spells the value with an underscore, section 7.24 of the specification with a
+        // hyphen.
+        final ConvertedBom convertedBom = SpdxBomConverter.convert(
+                /* language=JSON */ """
+                {
+                  "spdxVersion": "SPDX-2.3",
+                  "SPDXID": "SPDXRef-DOCUMENT",
+                  "documentNamespace": "https://example.com/ns",
+                  "documentDescribes": ["SPDXRef-image"],
+                  "packages": [
+                    {"SPDXID": "SPDXRef-image", "name": "image", "primaryPackagePurpose": "%s"}
+                  ]
+                }
+                """.formatted(purpose).getBytes(StandardCharsets.UTF_8), BomFormat.SPDX_2_JSON);
+
+        assertThat(convertedBom.bom().getMetadata().getComponent().getType())
+                .isEqualTo(Component.Type.OPERATING_SYSTEM);
     }
 
     @ParameterizedTest

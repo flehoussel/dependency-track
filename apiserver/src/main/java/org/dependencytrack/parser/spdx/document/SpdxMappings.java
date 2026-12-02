@@ -103,7 +103,8 @@ final class SpdxMappings {
             case "FRAMEWORK" -> Component.Type.FRAMEWORK;
             case "LIBRARY" -> Component.Type.LIBRARY;
             case "CONTAINER" -> Component.Type.CONTAINER;
-            case "OPERATING-SYSTEM" -> Component.Type.OPERATING_SYSTEM;
+            // The SPDX 2.3 JSON schema has the underscore, section 7.24 of the specification and SPDX 2.3.1 the hyphen.
+            case "OPERATING-SYSTEM", "OPERATING_SYSTEM" -> Component.Type.OPERATING_SYSTEM;
             case "DEVICE" -> Component.Type.DEVICE;
             case "FIRMWARE" -> Component.Type.FIRMWARE;
             case "FILE" -> Component.Type.FILE;
